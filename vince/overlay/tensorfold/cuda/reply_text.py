@@ -13,7 +13,8 @@ from typing import Any
 
 from tensorfold.server.stopping import StopPolicy
 from tensorfold.server.tools import _GLM_NAME_RE as _GLM_NAME, parse_glm_tool_call_block
-from tensorfold.tool_parameters import decode_parameter, nullable_text, parameter_schemas, typed_parameter
+from tensorfold.tool_parameters import (decode_parameter, decode_untyped, nullable_text, parameter_schemas,
+                                        typed_parameter, untyped_parameter)
 
 _CALL_OPEN, _CALL_CLOSE = "<tool_call>", "</tool_call>"
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL)
@@ -101,62 +102,111 @@ def _tool_name(tool: dict[str, Any]) -> str:
     return str((fn or tool).get("name") or "").strip() if isinstance(tool, dict) else ""
 
 
-def parse_tool_calls(text: str, tools: list[dict[str, Any]], *, max_calls: int | None = None) -> tuple[str, list[dict[str, Any]] | None]:
-    """Qwen ``<function=name><parameter=k>v</parameter></function>``, GLM ``name<arg_key>..`` or JSON calls."""
+def _read_call(block: str, tools: list[dict[str, Any]], schemas: dict[str, dict[str, Any]], strict: bool) -> tuple[Any, Any]:
+    """(name, arguments) of the call a ``<tool_call>`` block holds, or (None, {}) when it is not a call."""
+
+    name, args = None, {}
+    try:
+        payload = json.loads(block)
+        if isinstance(payload, dict):
+            fn = payload.get("function") if isinstance(payload.get("function"), dict) else payload
+            name = fn.get("name")
+            args = fn.get("arguments", fn.get("parameters", {}))
+            if isinstance(args, str):
+                args = json.loads(args) if args.strip() else {}
+    except (json.JSONDecodeError, AttributeError):
+        m = _TOOL_FUNCTION_BLOCK_RE.match(block)
+        if m:
+            if strict and _TOOL_PARAMETER_BLOCK_RE.sub("", m.group(2)).strip():
+                return None, {}
+            name = m.group(1).strip()
+            # typed parameters (array, object, number...) decode per the tool's schema, as the Mac server does
+            props = schemas.get(name.lower(), {})
+            args = {key: decode_parameter(value, props.get(key, {}))
+                    for key, value in ((p.group(1).strip(), p.group(2))
+                                       for p in _TOOL_PARAMETER_BLOCK_RE.finditer(m.group(2)))}
+        else:
+            glm = parse_glm_tool_call_block(repair_glm_keys(block), tools, complete=strict)
+            if glm is not None:
+                name, args = glm
+    return (name, args) if isinstance(name, str) and name.strip() else (None, {})
+
+
+def _inside_value(before: str) -> bool:
+    """Whether the text from a call's opener up to a later opener leaves a value open (an unbalanced ``{``, an open
+    ``<arg_value>`` or ``<parameter=``): the later opener is then quoted inside the call, and never read as a call."""
+
+    return (before.count("{") > before.count("}") or before.count("<arg_value>") > before.count("</arg_value>")
+            or before.lower().count("<parameter=") > before.lower().count("</parameter>"))
+
+
+def parse_tool_calls(text: str, tools: list[dict[str, Any]], *, max_calls: int | None = None, guard: bool = False,
+                     rejects: list[dict[str, Any]] | None = None) -> tuple[str, list[dict[str, Any]] | None]:
+    """Qwen ``<function=name><parameter=k>v</parameter></function>``, GLM ``name<arg_key>..`` or JSON calls.
+
+    A block that is not a call to an offered tool stays in the text. When such a block holds a later ``<tool_call>``
+    opener outside any open value (prose that quotes the markup, then the call), the read starts again at that opener,
+    so the call after the prose is the call. ``guard`` hides well-formed calls to tools the request did not offer,
+    unless that would leave the reply with no text and no call. ``rejects`` collects what was not turned into a call:
+    ``{"reason", "name", "text", "fate"}``. (The retry and the guard follow Mia's AI Lab's GLM recipes: engine
+    patches 0103, 0111 and 0116 of GLM-5.3-Flash-DGX-Sparks-1104.)"""
 
     if not tools:
         return text, None
     known = {_tool_name(t).lower(): _tool_name(t) for t in tools}
     schemas = parameter_schemas(tools)
+    strict = max_calls is not None
     calls: list[dict[str, Any]] = []
     residue: list[str] = []
-    cursor = 0
-    for match in _TOOL_CALL_BLOCK_RE.finditer(text):
-        residue.append(text[cursor:match.start()])
-        cursor = match.end()
-        if max_calls is not None and len(calls) >= max_calls:
+    found: list[dict[str, Any]] = []
+    cursor = pos = 0
+    while (match := _TOOL_CALL_BLOCK_RE.search(text, pos)) is not None:
+        start, end = match.start(), match.end()
+        if strict and len(calls) >= max_calls:
+            residue.append(text[cursor:start])
+            cursor = pos = end
             continue
-        block = match.group(1).strip()
-        name, args = None, {}
-        try:
-            payload = json.loads(block)
-            if isinstance(payload, dict):
-                fn = payload.get("function") if isinstance(payload.get("function"), dict) else payload
-                name = fn.get("name")
-                args = fn.get("arguments", fn.get("parameters", {}))
-                if isinstance(args, str):
-                    args = json.loads(args) if args.strip() else {}
-        except (json.JSONDecodeError, AttributeError):
-            m = _TOOL_FUNCTION_BLOCK_RE.match(block)
-            if m:
-                if max_calls is not None and _TOOL_PARAMETER_BLOCK_RE.sub("", m.group(2)).strip():
-                    continue
-                name = m.group(1).strip()
-                # typed parameters (array, object, number...) decode per the tool's schema, as the Mac server does
-                props = schemas.get(name.lower(), {})
-                args = {key: decode_parameter(value, props.get(key, {}))
-                        for key, value in ((p.group(1).strip(), p.group(2))
-                                           for p in _TOOL_PARAMETER_BLOCK_RE.finditer(m.group(2)))}
-            else:
-                glm = parse_glm_tool_call_block(repair_glm_keys(block), tools, complete=max_calls is not None)
-                if glm is not None:
-                    name, args = glm
-        if not name or str(name).lower() not in known:
-            if max_calls is None:
-                residue.append(match.group(0))
-            continue
-        if max_calls is not None:
+        name, args = _read_call(match.group(1).strip(), tools, schemas, strict)
+        offered = name is not None and name.lower() in known
+        if strict and offered:
             try:
                 if not isinstance(args, dict):
-                    continue
+                    raise TypeError
                 json.dumps(args, allow_nan=False)
             except (ValueError, TypeError):
+                offered, name = False, None
+        if not offered:
+            inner = text.find(_CALL_OPEN, start + len(_CALL_OPEN), end)
+            if inner >= 0 and not _inside_value(text[start + len(_CALL_OPEN):inner]):
+                pos = inner                     # prose that quoted the opener: the call may begin at the later one
                 continue
+            residue.append(text[cursor:start])
+            cursor = pos = end
+            reject = {"reason": "unknown_tool_name" if name is not None else "malformed", "name": name or "",
+                      "text": match.group(0), "fate": "kept as text"}
+            found.append(reject)
+            if strict:
+                reject["fate"] = "dropped (one call a reply)"
+            elif guard and name is not None:
+                reject["fate"] = "hidden (guard)"
+            else:
+                residue.append(match.group(0))
+            continue
+        residue.append(text[cursor:start])
+        cursor = pos = end
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
-                      "function": {"name": known[str(name).lower()],
+                      "function": {"name": known[name.lower()],
                                    "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}})
     residue.append(text[cursor:])
-    return "".join(residue).strip(), calls or None
+    content = "".join(residue).strip()
+    if guard and not strict and not content and not calls and any(r["fate"].startswith("hidden") for r in found):
+        # hiding would leave an empty reply, which an agent reads as a failed generation and retries: they stay
+        content, calls_ = parse_tool_calls(text, tools, max_calls=max_calls, rejects=found[:0])
+        for r in found:
+            r["fate"] = "kept as text (the reply would be empty)"
+    if rejects is not None:
+        rejects.extend(found)
+    return content, calls or None
 
 
 _THINK_CLOSE = "</think>"
@@ -296,6 +346,7 @@ class GlmCallStreamer:
         self.schema: dict[str, Any] = {}               # the current call's parameter schemas
         self.value_schema: dict[str, Any] | None = None     # the current typed value's schema, None for text
         self.maybe_null = False                         # a nullable text value that may still be ``null``: held
+        self.untyped = False                            # the current value's parameter is declared without a type
         self.sent = 0                                   # calls sent whole (the last one may still be open)
 
     def _args(self, out: list[dict[str, Any]], piece: str) -> None:
@@ -372,7 +423,8 @@ class GlmCallStreamer:
                     continue
                 key = rest[:end].strip()
                 schema = self.schema.get(key, {})
-                self.value_schema = schema if typed_parameter(schema) else None
+                self.untyped = untyped_parameter(self.schema, key)      # an object or array, else text: read whole
+                self.value_schema = schema if typed_parameter(schema) or self.untyped else None
                 self.maybe_null = self.value_schema is None and nullable_text(schema)
                 opened = "{" if not self.calls[-1]["function"]["arguments"] else ","
                 quote = "" if self.value_schema is not None or self.maybe_null else '"'
@@ -388,7 +440,8 @@ class GlmCallStreamer:
                 if self.value_schema is not None:       # typed: decoded whole, as the end parser does
                     if end < 0:
                         return out
-                    self._args(out, _json(decode_parameter(rest[:end], self.value_schema, python=False)))
+                    self._args(out, _json(decode_untyped(rest[:end]) if self.untyped
+                                          else decode_parameter(rest[:end], self.value_schema, python=False)))
                 elif self.maybe_null:                   # text or null: held while it may still be ``null``
                     written = rest[:end] if end >= 0 else rest[:len(rest) - max(_partial_tag(rest, _VALUE_END), _partial_tag(rest, _KEY))]
                     if end >= 0 and written == "null":

@@ -173,6 +173,44 @@ def fill_rows(prefill_rows: int, grid: int = 0, value: str | None = None) -> int
     return rows
 
 
+def group_rows(unit: int, value: str | None = None) -> int:
+    """TF_GLM_PF_GROUP_ROWS (with TF_GLM_MULTI_PREFILL=1; rank 0 alone decides): a waiting prompt shares a chunk with
+    others only while it has at most this many rows to its next stop; a longer one fills alone, in chunks of its own.
+    A chunk of several prompts runs without the two-halves split and the own-row DSA front (``microbatch``,
+    ``own_front``: one stream's chunks only), so it pays for short prompts, whose forwards are mostly fixed cost, and
+    costs long ones a quarter of their speed (measured on four Sparks, two and four prompts at once: 512 and 1,024
+    tokens each faster together, 2,048 level, 4,096 and 8,192 19-28% slower together than one after the other).
+    A multiple of the fill unit; 0 (the default): every waiting prompt shares, as before."""
+
+    value = (os.environ.get("TF_GLM_PF_GROUP_ROWS", "") if value is None else value).strip() or "0"
+    rows = int(value) if value.isdecimal() else -1
+    if rows < 0 or rows % unit:
+        raise ValueError(f"TF_GLM_PF_GROUP_ROWS: 0 or a multiple of {unit} rows, not {value!r}")
+    return rows
+
+
+# pf switches busy_rows / fill_budget_ms (prefill work; rank 0 alone decides a chunk's rows and a slice's layers, the
+# other ranks fill to the stop and run the layers their messages name): values to compare without a restart. Unset
+# (-1 / 0): the start's TF_GLM_PF_BUSY_ROWS and TF_GLM_FILL_BUDGET_MS.
+RT_BUSY_ROWS = -1
+RT_FILL_BUDGET_MS = 0.0
+
+
+def busy_rows(prefill_rows: int, unit: int, value: str | None = None) -> int:
+    """TF_GLM_PF_BUSY_ROWS: rows of a foreground prompt's chunk while other streams decode, with layer-sliced fills
+    (TF_GLM_FILL_BUDGET_MS above 0, which bound how long the replies wait whatever the chunk's rows). 0 (the default):
+    TF_GLM_FILL_ROWS, the size from before the slices (1,024 rows: a forward that short is mostly fixed cost, ~2,200
+    tok/s where a full chunk runs 4,100). A multiple of the fill unit up to the prompt chunk. Background prompts and
+    unsliced fills keep TF_GLM_FILL_ROWS."""
+
+    value = (os.environ.get("TF_GLM_PF_BUSY_ROWS", "") if value is None else value).strip() or "0"
+    rows = int(value) if value.isdecimal() else -1
+    if rows < 0 or rows % unit or rows > prefill_rows:
+        raise ValueError(f"TF_GLM_PF_BUSY_ROWS: 0 or a multiple of {unit} rows up to the {prefill_rows}-row prompt "
+                         f"chunk, not {value!r}")
+    return rows
+
+
 def fill_unit(grid: int) -> int:
     """Rows a prompt chunk cut short of a stream's next stop comes in multiples of (a multi-prompt chunk's share of
     the row budget): 64 and the prompt grid (as TF_GLM_FILL_ROWS), so every cut stays on the grid."""
@@ -485,6 +523,10 @@ class MultiDecoder:
 
     window = MAX_WINDOW                 # rows of a round's windows together (TF_GLM_MULTI_WINDOW; set by __init__)
     kept_bytes_cap = 0                  # TF_GLM_KEPT_BYTES_GIB in bytes (0: off; set by __init__)
+    heat = None                         # rank 0's heat band (TF_GLM_HEAT_HIGH / _LOW; set by __init__)
+    group_rows = 0                      # TF_GLM_PF_GROUP_ROWS (0: every waiting prompt shares; set by __init__)
+    busy_rows = 0                       # TF_GLM_PF_BUSY_ROWS (0: TF_GLM_FILL_ROWS; set by __init__)
+    passed = 0                          # chunks in a row that went to a prompt younger than the oldest waiting one
 
     def __init__(self, engine, streams: int, *, verify=None, drafts=None, draft_graphs: bool | None = None,
                  tune: MultiSettings | None = None, row_ms: Sequence[float] | None = None,
@@ -528,6 +570,9 @@ class MultiDecoder:
                 raise ValueError("TF_GLM_MULTI_PREFILL=1 needs the latent cache (TF_GLM_LATENT=1)")
         self.unit = fill_unit(self.grid)
         self.grouped = {"chunks": 0, "pieces": 0, "rows": 0}           # rank 0's multi-prompt chunks, for /health
+        self.group_rows = group_rows(self.unit) if self.group else 0    # TF_GLM_PF_GROUP_ROWS (rank 0 decides)
+        self.busy_rows = busy_rows(e.prefill_rows, self.unit)           # TF_GLM_PF_BUSY_ROWS (rank 0 decides)
+        self.passed = 0
         self.drafts = drafts
         if self.drafts is None and engine.drafter is not None:
             from .dflash2_multi import MultiDrafter
@@ -779,7 +824,8 @@ class MultiDecoder:
             e.reset()
             for _ in prefill_chunk_steps(e, timing_tokens(self.w.cfg.vocab, 64), 0, 64, head=False):
                 pass
-            for rows in sorted({min(r, self.fill_rows) for r in (64, 256, 512, 1024)} | {self.fill_rows}):
+            for rows in sorted({min(r, self.fill_rows) for r in (64, 256, 512, 1024)} | {self.fill_rows}
+                               | ({self.busy_rows} if self.busy_rows else set())):
                 e.reset()
                 for _ in prefill_chunk_steps(e, timing_tokens(self.w.cfg.vocab, rows), 0, rows, head=False):
                     pass                            # shape-specific warmup before its measured pass
@@ -1800,14 +1846,19 @@ class MultiDecoder:
         lane = self._fill_turn()
         if self.partial is not None and lane is not None:
             return self._part_iteration()
-        # heat bands: a prompt chunk that is due waits while this Spark is hot, unless a reply is being written (decode
-        # is never held) or the chunk is a kept head's replay (no rows). Nothing was sent: the other ranks wait for the
-        # next message as between any two chunks, and the next call asks again (cancels and new requests still land).
-        if (lane is not None and self.heat is not None and lane.head is None
-                and not any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values())
-                and self.heat.hold()):
-            time.sleep(0.25)
-            return []
+        # heat bands: a prompt chunk that is due waits while this Spark is hot (decode is never held: while a reply is
+        # being written this iteration is a decode round instead), unless the chunk is a kept head's replay (no rows).
+        # Nothing was sent: the other ranks wait for the next message as between any two chunks, and the next call asks
+        # again (cancels and new requests still land).
+        if lane is not None and self.heat is not None and lane.head is None and self.heat.hold():
+            if not any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values()):
+                time.sleep(0.25)
+                return []
+            # a reply is being written: its rounds go on, and the prompt's next chunk waits for the band here too
+            # (with TF_GLM_PF_BUSY_ROWS a prompt filled beside a reply is close to a full prefill's load)
+            lane = None
+        if lane is not None and self.group_rows:
+            lane = self._short_first(lane)
         group = self._group(lane) if lane is not None and self.group else None
         busy = any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values())
         if lane is not None and busy and self.fill_budget and lane.head is None:
@@ -1875,7 +1926,8 @@ class MultiDecoder:
         pending = self.partial
         lo = pending.layer
         busy = any(l.decoding and not l.paused and not l.s.done for l in self.lanes.values())
-        hi = self.fill_costs.stop(pending.rows, lo, self.fill_budget) if busy else len(self.w.layers)
+        budget = RT_FILL_BUDGET_MS if RT_FILL_BUDGET_MS > 0 else self.fill_budget       # pf switch fill_budget_ms
+        hi = self.fill_costs.stop(pending.rows, lo, budget) if busy else len(self.w.layers)
         if pending.many:
             payload = [len(pending.group), lo, hi, *[v for lane, stop in pending.group for v in (lane.sid, stop)]]
             self._emit(MFILLPART, payload)
@@ -2009,7 +2061,7 @@ class MultiDecoder:
         pos, n = lane.st.pos, len(lane.s.prompt)
         stop = next((p for p in lane.stops if p > pos), n)
         busy = any(l.decoding and not l.s.done for l in self.lanes.values())
-        rows = self.fill_rows if busy or lane.s.background else self.e.prefill_rows
+        rows = self.fill_rows if lane.s.background else self._busy_rows() if busy else self.e.prefill_rows
         if merge and not busy and not lane.s.background and self._merge_tail(lane):
             return n                          # the last rows with the chunk before them (``_fill`` keeps the point)
         from . import forward as _fwd
@@ -2020,6 +2072,45 @@ class MultiDecoder:
             size = -(-(stop - pos) // k // self.unit) * self.unit
             return min(stop, pos + min(size, rows))
         return min(stop, pos + rows)
+
+    def _busy_rows(self) -> int:
+        """Rank 0: rows of a foreground prompt chunk while other streams decode: TF_GLM_PF_BUSY_ROWS (or the pf switch
+        busy_rows) when fills are layer-sliced, else TF_GLM_FILL_ROWS."""
+
+        rows = RT_BUSY_ROWS if RT_BUSY_ROWS >= 0 else self.busy_rows
+        if rows <= 0 or not self.fill_budget:
+            return self.fill_rows
+        return max(self.unit, min(self.e.prefill_rows, rows // self.unit * self.unit))
+
+    def _to_stop(self, lane: Lane) -> int:
+        """Rows from the lane's position to its next stop (a kept point or its prompt's end)."""
+
+        pos = lane.st.pos
+        return next((p for p in lane.stops if p > pos), len(lane.s.prompt)) - pos
+
+    def _short_first(self, lane: Lane) -> Lane:
+        """Rank 0, TF_GLM_PF_GROUP_ROWS: the lane this iteration's prompt chunk starts from, ``lane`` being the
+        oldest. Long prompts fill alone now, a chunk at a time, so the order matters. The waiting foreground prompt
+        with the fewest rows left goes before the oldest when it has at most half the oldest's rows left (a short
+        prompt's first token does not wait behind a long prompt's chunks; prompts of like size keep their order, the
+        first whole before the second), but not more than twice in a row, after which the oldest gets a chunk (a run
+        of shorter prompts cannot hold a long one back; twice, because short prompts that share a chunk need a second
+        one for their tails). The other ranks fill whichever stream the message names."""
+
+        def plain(l: Lane) -> bool:
+            return not l.decoding and l.feed is None and l.head is None and not l.s.background
+
+        def left(l: Lane) -> int:
+            return len(l.s.prompt) - l.st.pos
+
+        if not plain(lane):
+            return lane
+        pick = min((l for l in self.lanes.values() if plain(l)), key=lambda l: (left(l), l.order))
+        if pick is lane or 2 * left(pick) > left(lane) or self.passed >= 2:
+            self.passed = 0
+            return lane
+        self.passed += 1
+        return pick
 
     def _group(self, first: Lane) -> list[tuple[Lane, int]] | None:
         """Rank 0, TF_GLM_MULTI_PREFILL=1: the (lane, stop) pieces of this iteration's prompt chunk when it can hold
@@ -2035,9 +2126,14 @@ class MultiDecoder:
 
         if not plain(first):
             return None
+        # TF_GLM_PF_GROUP_ROWS: only prompts with at most that many rows to their next stop share a chunk; a longer
+        # ``first`` fills alone (``_fill``: the two-halves chunk, the own-row front, the merged tail)
+        short = self.group_rows
+        if short and self._to_stop(first) > short:
+            return None
         busy = any(l.decoding and not l.s.done for l in self.lanes.values())
-        left = self.fill_rows if busy else self.e.prefill_rows
-        lanes = sorted((l for l in self.lanes.values() if plain(l)),
+        left = self._busy_rows() if busy else self.e.prefill_rows
+        lanes = sorted((l for l in self.lanes.values() if plain(l) and (not short or self._to_stop(l) <= short)),
                        key=lambda l: (bool(l.s.background), len(l.s.prompt) - l.st.pos, l.order))
         out: list[tuple[Lane, int]] = []
         for l in lanes:

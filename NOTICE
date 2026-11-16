@@ -174,19 +174,22 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 
   Added: start-vince.sh, stop-vince.sh, .gitignore, .env (two of the project's own settings switched on) and the
   folder vince/ (modes.sh, local.sh.example, build-image.sh, check.sh, CREDITS.md, tools/, results/, overlay/ and the
-  diff glm53-vince-v2.5.patch); docs/img/v2.4-sparkdash-*.png (three screenshots of this fork's measurements).
+  diff glm53-vince-v2.8.patch); docs/img/v2.4-sparkdash-*.png (three screenshots of this fork's measurements).
   Changed: README.md is this fork's (the project's README is kept as README-Mia.md); CHANGELOG.md has this fork's
   entries on top; this section of NOTICE. start.sh: the COPY_MAX check allows up to TF_GLM_MAX_ROWS - 1 (was 15).
   scripts/config.sh: TF_GLM_WIDE_GRAPHS reads WIDE_GRAPHS when it is set. .github/: the issue and pull-request
   templates point at this fork; the project's sponsor button (FUNDING.yml) and its contact links are removed, since
-  they are the project's own and not this fork's to offer.
-  Not changed: patches/, zig/, the rest of scripts/, the other start and stop scripts, the rest of docs/, tests/,
+  they are the project's own and not this fork's to offer. tests/cpu: test_group_rows.py and test_heat_busy.py are
+  new (this fork's rules for prompts that wait together and for the heat band beside a reply);
+  test_prompt_arith_identity.py counts the two arithmetic choices this fork added (FP8 activations, bf16 expert
+  outputs).
+  Not changed: patches/, zig/, the rest of scripts/, the other start and stop scripts, the rest of docs/ and tests/,
   tools/, CREDITS.md, LICENSE.
 
 vince/overlay (modified TensorFold files)
   The files under vince/overlay/tensorfold/ are files of TensorFold v0.6.0 as this project's patches/ leave them,
   modified further by this fork; vince/build-image.sh copies them over the installed package in an image layer on
-  top of the project's image. vince/glm53-vince-v2.5.patch is the diff of this fork's changes against that package.
+  top of the project's image. vince/glm53-vince-v2.8.patch is the diff of this fork's changes against that package.
   They stay under TensorFold's licenses as described above (Apache-2.0, and for code written before 0.6.0 its MIT
   notice: keep TensorFold's NOTICE and the copyright and permission notice above with any copy), with the changes of
   patches/ under Apache-2.0 as credited above (among them, in exl3.cu, exl3.cpp and exl3_mm.py, the decode loads
@@ -240,6 +243,17 @@ Tool-call rules (v2.5)
   vince/overlay/tensorfold/cuda/server.py: this fork's own text and code, off unless TF_GLM_TOOL_RULES=1. Measured with
   tool-eval-bench by SeraphimSerapis (https://github.com/SeraphimSerapis/tool-eval-bench, MIT); nothing of it is
   copied.
+
+Tool-call parsing (v2.7; the work of 2026-11-12)
+  vince/overlay/tensorfold/cuda/reply_text.py, server/tools.py, tool_parameters.py and one hook in cuda/server.py:
+  the rules of Mia's AI Lab's GLM-5.3-Flash-DGX-Sparks-1104 patches 0103, 0105, 0111 and 0116
+  (https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104, Apache-2.0), which are written for the Zig engine;
+  the Python here is this fork's, written for this engine. Rules only, no code.
+
+The start, prompts that arrive while the server is busy, the heat band beside a reply (v2.7, v2.8)
+  vince/overlay/tensorfold/vision/glm.py and families/glm5_next/cuda/dflash2.py (a copy before the move to the
+  GPU, one line each), multi.py (TF_GLM_PF_GROUP_ROWS, TF_GLM_PF_BUSY_ROWS, the heat band's hook), pf_switches.py
+  (two keys) and engine.py (one log line): this fork's own changes to TensorFold's and the project's files.
 
 A note on the DFlash2 drafter's licence
   The project's NOTICE above records CC BY-NC-ND 4.0 for incoai/GLM-5.3-Flash-DFlash2. Its model card read on

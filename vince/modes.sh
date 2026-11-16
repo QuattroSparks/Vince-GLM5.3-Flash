@@ -5,12 +5,14 @@
 #   fast  (default) the RoCE ring exchange + four prompt-precision switches (replies not bit-identical to Mia's stock
 #                   build; quality-checked) + v2's five same-bits switches + v2.2's 12,288-row chunks and three more
 #                   same-bits switches + v2.3's three short-prompt settings + v2.1's two decode switches + v2.4's
-#                   32-row verify windows and heat bands
-#   exact           the RoCE ring exchange + 6,144-row prompt chunks + v2.1's two decode switches + v2.4's heat bands:
+#                   32-row verify windows and heat bands + v2.7's rules for prompts that arrive while the server
+#                   is busy
+#   exact           the RoCE ring exchange + 6,144-row prompt chunks + v2.1's two decode switches + v2.4's heat bands
+#                   + v2.8's drafter quantization (drafts only):
 #                   every greedy reply
 #                   bit-identical to Mia's stock build
 #   stock           Mia's image and settings, unchanged
-VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v2.5}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
+VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v2.8}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
 ENGINE=python                         # Mia's TensorFold v0.6.0 Python engine: the engine vince/overlay modifies
 case "${VINCE_MODE:-fast}" in
   fast|exact)
@@ -21,9 +23,14 @@ case "${VINCE_MODE:-fast}" in
     # v2.1: two decode switches that change no arithmetic (fast and exact alike)
     export TF_GLM_DEC_CPUS=big        # every thread of a rank on the ten big cores (the round loop, the RoCE proxy)
     export TF_GLM_DEC_MSG=1           # a round's message to the other ranks as one RoCE frame, not two NCCL gathers
+    # v2.8: TensorFold's switch for DFlash2's 4-bit copies: least-squares ranges, not min / max. Its deeper drafts
+    # land more often (prose 93.9 -> 95.0 tok/s, story 74.3 -> 74.6, code 99.6 -> 100.0); drafts only propose, so
+    # no reply changes (fast and exact alike)
+    export TF_GLM_DRAFT_QUANT=mse
     # v2.4: heat bands, TensorFold's TF_HEAT_HIGH / TF_HEAT_LOW for this engine; no reply changes (fast and exact alike)
     export TF_GLM_HEAT_HIGH="${TF_GLM_HEAT_HIGH:-78}"   # the head holds a prompt's next chunk while its GPU reads above
-    export TF_GLM_HEAT_LOW="${TF_GLM_HEAT_LOW:-72}"     #   78 C, until 72 C or less; decode is never held; 0 / 0: off
+    export TF_GLM_HEAT_LOW="${TF_GLM_HEAT_LOW:-72}"     #   78 C, until 72 C or less; decode is never held (since v2.8 the
+                                                      #   chunk also waits while a reply is being written); 0 / 0: off
     if [[ "${VINCE_MODE:-fast}" == fast ]]; then
       # v1: four prompt-precision switches (they change the rounding of prompt arithmetic)
       export TF_GLM_PF_FP8=1          # FP8 activations for the 4-bit dense prompt projections
@@ -55,6 +62,21 @@ case "${VINCE_MODE:-fast}" in
       # the system message of a request that offers tools (server/tools.py TOOL_RULES; TF_GLM_TOOL_RULES_TEXT replaces
       # them). They were tuned on one benchmark's harness: a harness's own system prompt is the better place.
       export TF_GLM_TOOL_RULES="${TF_GLM_TOOL_RULES:-0}"
+      # v2.7: the tool-call guard, OFF by default. TF_GLM_TOOL_CALL_GUARD=1 keeps tool-call markup out of a reply
+      # when the request could not have taken the call (no tools sent, or tool_choice "none", after a history with
+      # calls: a closing system note, and the markup hidden; a call to a tool the request did not offer: hidden,
+      # unless the reply would be empty). Leave it off for a client that reads calls out of the reply text itself.
+      # TF_GLM_TOOL_CALL_DEBUG=1 adds the model's envelope text to each "tool call rejected" log line.
+      export TF_GLM_TOOL_CALL_GUARD="${TF_GLM_TOOL_CALL_GUARD:-0}"
+      # v2.7: prompts that arrive while the server is busy. Scheduling only: no reply changes (check.sh's
+      # "concurrent == solo" and "beside a writer == solo")
+      export TF_GLM_PF_GROUP_ROWS=1536     # cold prompts at once: only those with at most 1,536 rows to go share a
+                                           #   chunk; longer ones fill alone, the one with the fewest rows left first
+                                           #   (8 prompts of 8k: 3,097 -> 3,896 tok/s; the first done in 2.2 s, not 4-8)
+      export TF_GLM_PF_BUSY_ROWS=12288     # a prompt that arrives while a reply is being written fills in full chunks,
+      FILL_BUDGET_MS="${FILL_BUDGET_MS:-100}"   # a few layers (~100 ms) at a time between the reply's rounds, not in
+                                           #   1,024-row chunks 200 ms at a time (32k prompt: 2,238 -> 2,832 tok/s
+                                           #   while the reply being written keeps 19 tok/s instead of 11)
       # exact mode keeps v1's settings: the same-bits prefill switches are not re-verified there yet (PART16 and ZC
       # only act on bf16 partials)
     fi

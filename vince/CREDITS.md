@@ -105,6 +105,28 @@ The engineering (code, measurements, documentation) was done with [Claude Code](
 - The quality comparison with stock uses sparkDash's quality bench (**Mia's AI Lab**), unchanged.
 - The server already honoured `parallel_tool_calls: false`: that is **TensorFold's** and **Mia's AI Lab's** work.
 
+## v2.6 to v2.8 (2026-11-12 and 2026-11-16)
+
+- Tool-call parsing (`cuda/reply_text.py`, `server/tools.py`, `tool_parameters.py`, one hook in `cuda/server.py`):
+  the rules are those of **Mia's AI Lab's**
+  [GLM-5.3-Flash-DGX-Sparks-1104](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104) patches 0103 (a call
+  after prose that quotes its opener is the call), 0105 (a parameter without a type takes the object or array
+  written), 0111 and 0116 (the opt-in guard, a log line for each rejected call). Her patches are for the Zig engine;
+  the Python here is written for this engine, no code copied. `tool_parameters.py` came with her patches and already
+  credits **Jay Leaton's** glm53-tensorfold-spark for the parts adapted from his patch 0620.
+- The start (`vision/glm.py`, `dflash2.py`: a copy before the move to the GPU): two one-line changes in
+  **TensorFold's** files, found on this cluster; the same remedy as for Parakeet (v2.4, below). Worth having
+  upstream.
+- `TF_GLM_PF_GROUP_ROWS`, `TF_GLM_PF_BUSY_ROWS` and the heat band beside a reply (`multi.py`): this recipe's own
+  rules, a few dozen lines inside **Mia's AI Lab's** multi-stream scheduler. Everything they rest on is hers and is
+  used unchanged: multi-prompt chunks, the two-halves chunk and the own-row front that make a lone prompt fast, the
+  layer-sliced fills and their cost model (`FILL_BUDGET_MS`, her setting, 200 -> 100 here), and the heat bands as
+  ported from **TensorFold** in v2.4.
+- `TF_GLM_DRAFT_QUANT=mse`: **TensorFold's** switch and code, only switched on here. The draft policy `fnc7:0.3` is
+  **Mia's AI Lab's** default; the sweep of 2026-11-16 confirms it.
+- The decode diagnostics count polls in **b12x's** RoCEnante all-gather as TensorFold reimplements it, with Mia's
+  ring relay; that counter was a private build and is not in the image.
+
 ## Optional speech-to-text (v2.4)
 
 - `vince/extras/parakeet/`: **NVIDIA's** Parakeet TDT 0.6B v3 (CC BY 4.0) served through **Hugging Face
@@ -143,7 +165,7 @@ If this recipe saves you time, the thanks belong to them first.
   notices and adds a section stating what this fork changed (Apache-2.0, section 4).
 - The files in `vince/overlay` are modified TensorFold v0.6.0 files as Mia's 106 patches leave them, so they stay
   under TensorFold's licences (Apache-2.0, and its MIT notice for code written before v0.6.0), with Mia's and her
-  contributors' changes under Apache-2.0. `vince/glm53-vince-v2.5.patch` shows every change this fork made to them.
+  contributors' changes under Apache-2.0. `vince/glm53-vince-v2.8.patch` shows every change this fork made to them.
 - b12x, christopherowen/dgx-spark-networking: Apache-2.0 (code adapted, as listed above). dsgx10, pico-dgx-ds4: MIT
   (ideas only, no code).
 - Every licence in the table was read again at its source on 2026-11-12 (the repositories' licence files and the

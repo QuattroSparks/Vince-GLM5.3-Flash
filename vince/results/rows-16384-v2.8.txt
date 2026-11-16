@@ -1,0 +1,21 @@
+11:04:36 1. trace start (rank 0 under nsys)
+[pf-trace] LIVE on tensorfold-glm53:perla5 with PERLA_IMAGE=tensorfold-glm53:perla5 TF_GLM_PF_NSYS=1 TF_GLM_PF_NVTX=1 TF_GLM_PF_TRACE_MIN=30000 ; restart took 137 s; [start.sh] Server answered after 111s
+== size 8192: median 3,840 tok/s (min 3,840, max 3,840, n 1)
+== size 32768: median 3,227 tok/s (min 3,227, max 3,227, n 1)
+11:07:34 2. chunks of 16384 rows
+[pf-rows] LIVE on tensorfold-glm53:perla5 with PERLA_IMAGE=tensorfold-glm53:perla5 PERLA_ROWS=16384 PERLA_BUSY_ROWS=16384 ; restart took 138 s; [start.sh] Server answered after 112s
+[start.sh] Server answered after 112s
+== size 16384: median 3,975 tok/s (min 3,956, max 3,979, n 3)
+== size 32768: median 4,099 tok/s (min 4,099, max 4,102, n 3)
+== size 65536: median 4,091 tok/s (min 4,086, max 4,092, n 3)
+discarded 0 runs other requests got into; peak C [67, 65, 64, 61], MHz [2190, 2190, 2190, 2190], cooling waits 0 s, thermal slowdown added ms [0, 0, 0, 0]
+18.4 15.7 20.7 19.6 GiB available (ranks 0-3)
+11:12:15 3. the candidate's own settings
+[pf-cand] LIVE on tensorfold-glm53:perla5 with PERLA_IMAGE=tensorfold-glm53:perla5 ; restart took 132 s; [start.sh] Server answered after 106s
+[start.sh] Server answered after 106s
+== size 16384: median 3,996 tok/s (min 3,994, max 3,997, n 3)
+== size 32768: median 4,108 tok/s (min 4,105, max 4,116, n 3)
+== size 65536: median 4,111 tok/s (min 4,106, max 4,111, n 3)
+discarded 0 runs other requests got into; peak C [68, 65, 61, 65], MHz [2190, 2190, 2190, 2190], cooling waits 0 s, thermal slowdown added ms [0, 0, 0, 0]
+18.5 15.8 20.4 19.7 GiB available (ranks 0-3)
+11:16:50 END: tensorfold-glm53:perla5 Up 3 minutes (left serving)

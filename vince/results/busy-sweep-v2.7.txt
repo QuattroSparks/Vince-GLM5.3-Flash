@@ -1,0 +1,20 @@
+# A cold 32k / 8k / 2k prompt arriving while a story is being written (vince/tools/mixed.py), by the rows of a busy
+# prompt chunk and the slice length. 2026-11-16, dev image of the same scheduler (perla3), values set at run time
+# through the pf switches busy_rows / fill_budget_ms. 1024 rows / 200 ms = v2.5. v2.7 serves 12288 rows / 100 ms.
+## 32k
+busy_rows 1024, slices 200 ms: B 32962 tokens: prefill 14.73 s = 2,238 tok/s beside a writing stream | A chunks/s (about tokens): before 74.6, during 11.2 (165 in 14.7 s, longest pause 182 ms), after 73.2
+busy_rows 4096, slices 200 ms: B 32949 tokens: prefill 10.82 s = 3,045 tok/s beside a writing stream | A chunks/s (about tokens): before 70.0, during 12.4 (134 in 10.8 s, longest pause 200 ms), after 76.3
+busy_rows 12288, slices 200 ms: B 32949 tokens: prefill 10.06 s = 3,276 tok/s beside a writing stream | A chunks/s (about tokens): before 69.5, during 12.7 (128 in 10.1 s, longest pause 196 ms), after 77.5
+busy_rows 12288, slices 100 ms: B 32950 tokens: prefill 12.16 s = 2,710 tok/s beside a writing stream | A chunks/s (about tokens): before 76.5, during 20.5 (249 in 12.2 s, longest pause 81 ms), after 76.3
+busy_rows 12288, slices 60 ms: B 32952 tokens: prefill 12.58 s = 2,620 tok/s beside a writing stream | A chunks/s (about tokens): before 71.0, during 23.7 (298 in 12.6 s, longest pause 81 ms), after 77.6
+busy_rows 6144, slices 100 ms: B 32931 tokens: prefill 12.53 s = 2,627 tok/s beside a writing stream | A chunks/s (about tokens): before 73.4, during 21.1 (265 in 12.5 s, longest pause 67 ms), after 73.8
+busy_rows 6144, slices 60 ms: B 32931 tokens: prefill 15.99 s = 2,059 tok/s beside a writing stream | A chunks/s (about tokens): before 67.4, during 30.6 (490 in 16.0 s, longest pause 51 ms), after 78.8
+busy_rows 4096, slices 60 ms: B 32947 tokens: prefill 15.06 s = 2,187 tok/s beside a writing stream | A chunks/s (about tokens): before 73.9, during 27.0 (406 in 15.1 s, longest pause 58 ms), after 73.7
+busy_rows 4096, slices 30 ms: B 32956 tokens: prefill 20.21 s = 1,630 tok/s beside a writing stream | A chunks/s (about tokens): before 72.2, during 36.0 (728 in 20.2 s, longest pause 40 ms), after 79.3
+## 8k, then 2k
+busy_rows 1024, slices 200 ms: B 8274 tokens: prefill 4.07 s = 2,033 tok/s beside a writing stream | A chunks/s (about tokens): before 70.1, during 17.4 (71 in 4.1 s, longest pause 134 ms), after 78.7
+busy_rows 12288, slices 100 ms: B 8252 tokens: prefill 3.04 s = 2,716 tok/s beside a writing stream | A chunks/s (about tokens): before 69.2, during 22.4 (68 in 3.0 s, longest pause 94 ms), after 75.9
+busy_rows 12288, slices 60 ms: B 8262 tokens: prefill 3.63 s = 2,277 tok/s beside a writing stream | A chunks/s (about tokens): before 69.3, during 30.0 (109 in 3.6 s, longest pause 67 ms), after 74.8
+busy_rows 1024, slices 200 ms: B 2091 tokens: prefill 1.08 s = 1,933 tok/s beside a writing stream | A chunks/s (about tokens): before 72.9, during 28.7 (31 in 1.1 s, longest pause 78 ms), after 74.3
+busy_rows 12288, slices 100 ms: B 2090 tokens: prefill 1.10 s = 1,898 tok/s beside a writing stream | A chunks/s (about tokens): before 74.6, during 34.5 (38 in 1.1 s, longest pause 57 ms), after 72.8
+busy_rows 12288, slices 60 ms: B 2083 tokens: prefill 1.25 s = 1,668 tok/s beside a writing stream | A chunks/s (about tokens): before 72.6, during 40.0 (50 in 1.2 s, longest pause 34 ms), after 75.1

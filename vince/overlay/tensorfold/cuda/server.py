@@ -22,7 +22,8 @@ from tensorfold.server.tool_policy import ToolCallPolicy
 from tensorfold.engine.call_gate import CallGate, ThinkBudget, call_format, generate_gated
 from tensorfold.engine.loop_guard import LoopGuard
 from tensorfold.engine.tool_draft import ToolCallStreamer
-from tensorfold.server.tools import active_tool_specs, tool_choice_requires_call, with_tool_rules
+from tensorfold.server.tools import (active_tool_specs, history_called_tools, log_rejected_calls, tool_call_guard,
+                                     tool_choice_requires_call, with_guard_note, with_tool_rules)
 
 from tensorfold.cuda import health
 from tensorfold.cuda.chat_template import ChatTemplate
@@ -217,6 +218,7 @@ class App:
 
             def render(messages: list[dict[str, Any]], **images: bool) -> str:   # text renders as it always has
                 messages = with_tool_rules(messages, tools)     # TF_GLM_TOOL_RULES: off unless set
+                messages = with_guard_note(messages, tools)     # TF_GLM_TOOL_CALL_GUARD: off unless set
                 try:
                     return self.template.render(messages, tools=tools, enable_thinking=thinking, extra=kwargs,
                                                 **images)
@@ -372,6 +374,9 @@ class App:
         prompt, max_tokens = prepared.prompt, prepared.max_tokens
         tools, thinking = prepared.tools, prepared.thinking
         policy = ToolCallPolicy(body)
+        # TF_GLM_TOOL_CALL_GUARD=1: tool-call markup the request could not have taken never reaches the client as text
+        call_guard = tool_call_guard()
+        guard_bare = call_guard and chat and not tools and history_called_tools(body.get("messages"))
         sampling = prepared.sampling
         # end tokens end the reply and stay out of its text, unless it asks ignore_eos of an engine that reads it
         takes_stop_eos = "stop_eos" in inspect.signature(self.engine.generate).parameters
@@ -418,6 +423,8 @@ class App:
             if tools:
                 answer = (policy.content(answer, finished=finished) if policy.single
                           else hide_tool_calls(answer, finished=finished))
+            elif guard_bare:
+                answer = hide_tool_calls(answer, finished=finished)
             return reasoning, answer, raw
 
         serving: list[Any] = [None]
@@ -608,7 +615,12 @@ class App:
         raw_text = self.tok.decode([t for t in out if t not in ends], skip_special_tokens=False)
         text = stops.visible(raw_text) + closing[0]
         raw_answer = split(text, True)[1]
-        content, calls = parse_tool_calls(raw_answer, tools, max_calls=policy.max_calls) if tools else (answer, None)
+        rejects: list[dict[str, Any]] = []
+        content, calls = (parse_tool_calls(raw_answer, tools, max_calls=policy.max_calls, guard=call_guard,
+                                           rejects=rejects)
+                          if tools else (answer, None))
+        if guard_bare and (hidden := raw_answer.count("<tool_call>")):
+            rejects += [{"reason": "no_tools_offered", "name": "", "text": raw_answer, "fate": "hidden (guard)"}] * hidden
         content = policy.content(content) if tools else content
         call_deltas, streamed = [], 0
         # the calls streamed as sent, then any the streamer did not follow; calls held in the think block to the end
@@ -623,7 +635,10 @@ class App:
         if cut:
             content = answer.strip()
         elif tools and not ended and (at := content.rfind("<tool_call>")) >= 0 and "</tool_call>" not in content[at:]:
+            rejects.append({"reason": "unclosed", "name": "", "text": content[at:], "fate": "cut (the token limit)"})
             content, cut = content[:at].rstrip(), True     # the same for the end parser: an unclosed call is cut text
+        if rejects:
+            log_rejected_calls(rejects, offered=len(tools), thinking=bool(thinking))
         tail = content[sent["content"]:] if content.startswith(answer[:sent["content"]]) else ""
         if tail:
             final["content"] = tail

@@ -1,0 +1,79 @@
+=== same  11:18:32  temps C [49, 49, 48, 47] clocks [2190, 2190, 2190, 2190]
+think: 35 prompt tokens (0 cached), 320 out, 2.9 s
+same short
+same doc6k
+same doc20k
+same doc33k
+same think
+ALL IDENTICAL
+    done 11:18:59, server requests so far 16
+=== conc  11:19:14  temps C [52, 52, 51, 52] clocks [2190, 2190, 2190, 2190]
+short same 5.6 s {'cached_tokens': 0}
+doc6k same 11.3 s {'cached_tokens': 0}
+doc20k same 19.5 s {'cached_tokens': 0}
+doc33k same 24.4 s {'cached_tokens': 0}
+think same 10.9 s {'cached_tokens': 0}
+CONCURRENT == SOLO
+    done 11:19:42, server requests so far 21
+=== mixsame  11:19:57  temps C [53, 54, 52, 55] clocks [2190, 2190, 2190, 2190]
+short: same as solo (1.8 s beside 1 writing stream), story same
+doc6k: same as solo (3.8 s beside 1 writing stream), story same
+doc20k: same as solo (10.9 s beside 1 writing stream), story same
+doc33k: same as solo (14.2 s beside 1 writing stream), story same
+think: same as solo (3.9 s beside 1 writing stream), story same
+BESIDE A WRITER == SOLO
+    done 11:22:16, server requests so far 32
+=== decode  11:22:31  temps C [56, 55, 54, 59] clocks [2190, 2190, 2190, 2190]
+decode prose: median 70.8 tok/s (71.6, 70.6, 70.8)
+decode code: median 95.4 tok/s (95.8, 95.4, 94.1)
+    done 11:23:01, server requests so far 38
+=== rep  11:23:16  temps C [55, 55, 53, 58] clocks [2190, 2190, 2190, 2190]
+[base] story    median   71.1  min   70.1  max   71.7  (71.1, 71.7, 70.1, 71.1)
+[base] conc1    median   69.9  min   69.3  max   74.4  (70.2, 69.3, 69.6, 74.4)
+[base] sdprose  median   90.7  min   89.9  max   90.9  (89.9, 90.7, 90.7, 90.9)
+[base] sd07     median   91.0  min   90.7  max   91.4  (91.2, 91.4, 90.7, 90.8)
+[base] code     median   97.3  min   97.1  max   97.8  (97.8, 97.1, 97.3)
+    done 11:24:44, server requests so far 58
+=== prefill  11:24:59  temps C [55, 55, 53, 59] clocks [2190, 2190, 2190, 2190]
+== size 8192: median 3,884 tok/s (min 3,875, max 3,886, n 3)
+== size 16384: median 3,988 tok/s (min 3,984, max 3,989, n 3)
+== size 32768: median 4,113 tok/s (min 4,101, max 4,114, n 3)
+discarded 0 runs other requests got into; peak C [70, 68, 66, 73], MHz [2190, 2190, 2190, 2190], cooling waits 0 s, thermal slowdown added ms [0, 0, 0, 0]
+    done 11:26:02, server requests so far 68
+=== tool  11:26:17  temps C [55, 55, 53, 57] clocks [2190, 2190, 2190, 2190]
+PASS guard off: no tools sent: no call is returned [streamed]
+note tool_choice "none" [streamed]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+PASS guard off: tool_choice "none": no call is returned [streamed]
+14 passed, 0 failed
+tool call add_tags({"doc_id": 42, "tags": ["urgent", "finance", "q3"]})
+toolcheck: OK: tags is a JSON array
+    done 11:26:21, server requests so far 81
+=== toolcpu  11:26:36  temps C [54, 53, 52, 55] clocks [2190, 2190, 2190, 2190]
+175 passed, 0 failed
+    done 11:26:37, server requests so far 81
+=== pfs  11:26:52  temps C [52, 52, 50, 52] clocks [2190, 2190, 2190, 2190]
+c1 x 8192: 8274 prompt tokens in 2.13 s = 3,883 tok/s aggregate; grouped chunks +0 pieces +0 rows +0; each request s: [2.13]
+c2 x 8192: 16530 prompt tokens in 4.26 s = 3,885 tok/s aggregate; grouped chunks +0 pieces +0 rows +0; each request s: [4.25, 2.14]
+c4 x 8192: 33044 prompt tokens in 8.50 s = 3,885 tok/s aggregate; grouped chunks +0 pieces +0 rows +0; each request s: [2.17, 8.5, 6.4, 4.29]
+c8 x 8192: 66118 prompt tokens in 17.05 s = 3,878 tok/s aggregate; grouped chunks +0 pieces +0 rows +0; each request s: [8.57, 4.36, 12.82, 2.23, 6.46, 10.71, 14.93, 17.05]
+c2 x 512: 1091 prompt tokens in 0.55 s = 1,976 tok/s aggregate; grouped chunks +2 pieces +4 rows +1091; each request s: [0.55, 0.55]
+c4 x 512: 2186 prompt tokens in 0.88 s = 2,480 tok/s aggregate; grouped chunks +2 pieces +8 rows +2186; each request s: [0.88, 0.88, 0.88, 0.88]
+16384,512,512,512: 18146 tokens, all in 4.85 s (3,738 tok/s); done at s: [4.85, 2.85, 2.85, 2.85]; grouped chunks +2 pieces +6 rows +1634
+32768,2048,1024: 36111 tokens, all in 9.22 s (3,915 tok/s); done at s: [9.22, 4.0, 3.26]; grouped chunks +0 pieces +0 rows +0
+B 8264 tokens: prefill 3.02 s = 2,738 tok/s beside a writing stream | A chunks/s (about tokens): before 69.3, during 24.5 (74 in 3.0 s, longest pause 68 ms), after 73.3
+B 32954 tokens: prefill 11.58 s = 2,847 tok/s beside a writing stream | A chunks/s (about tokens): before 68.3, during 19.1 (221 in 11.6 s, longest pause 100 ms), after 73.5
+    done 11:28:27, server requests so far 121
+=== concb  11:28:42  temps C [57, 56, 55, 56] clocks [2190, 2190, 2190, 2190]
+prefill c1: 8025 prompt tokens in 2.08 s = 3,859 tok/s aggregate
+prefill c2: 16049 prompt tokens in 4.12 s = 3,895 tok/s aggregate
+prefill c4: 32103 prompt tokens in 8.25 s = 3,889 tok/s aggregate
+prefill c8: 64203 prompt tokens in 16.49 s = 3,894 tok/s aggregate
+decode  c1: 256 tokens in 3.85 s = 66.5 tok/s aggregate
+decode  c2: 512 tokens in 5.12 s = 100.0 tok/s aggregate
+decode  c4: 1024 tokens in 7.47 s = 137.0 tok/s aggregate
+decode  c8: 2048 tokens in 11.63 s = 176.1 tok/s aggregate
+    done 11:29:42, server requests so far 151
+=== needle  11:29:57  temps C [58, 57, 56, 57] clocks [2190, 2190, 2190, 2190]
+vince-check: needle 194851 tok, prefill 48.6843 s, total 50.1 s, answer 'violet-harbor-7291': CORRECT
+    done 11:30:48, server requests so far 152
+=== END 11:30:48  temps C [70, 66, 64, 65] clocks [2190, 2184, 2184, 2190]

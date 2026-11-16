@@ -1,5 +1,99 @@
 # Changelog
 
+## Vince GLM5.3 Flash v2.8 (2026-11-16): a start under two minutes, the heat band beside a reply; where the time goes now
+
+Image `tensorfold-glm53:vince-v2.8` (overlay label `c9e776e4a660`). No reply changes
+(`vince/check.sh`: ALL IDENTICAL, CONCURRENT == SOLO, BESIDE A WRITER == SOLO); prefill and decode as v2.7.
+
+- **The start takes 106-112 s** (three starts in a row; v2.7: 161 s, the morning's v2.5: 309 s). Sampling rank 0's
+  main thread every 3 s during a start (`TF_GLM_START_STACKS`, a dev wrapper) showed 51 s in the DFlash2 drafter's
+  `gpu()`: its tensors moved to the GPU straight from the mapped checkpoint file, 33 s in `fc.weight` alone, the same
+  fault as the vision tower's in v2.7. A copy first (`dflash2.py`); the values are the same.
+- **The heat band beside a reply.** While a reply was being written a hot head did not hold a waiting prompt's chunks
+  at all (the hold would have stopped the reply's rounds too). Since v2.7 such a prompt fills in full chunks, close
+  to a solo prefill's load, so the band now holds its next chunk while the reply's rounds go on
+  (`multi.py` `_iterate`; `tests/cpu/test_heat_busy.py`). Not seen hot on the Sparks: the checks peak at 70 C and the
+  band starts at 78.
+- **`TF_GLM_DRAFT_QUANT=mse`** (TensorFold's switch, new in this recipe's settings; added to v2.8 the same day, no
+  new image): the drafter's 4-bit copies are made with least-squares clipped ranges instead of min / max. One
+  request, the server's own decode rate, replies identical: prose 93.9 -> 95.0 tok/s, story 74.3 -> 74.6, code 99.6
+  -> 100.0; the first draft lands as often as before (64 / 82 / 84%), the deeper ones a little more. The draft
+  policy was swept again per request (`vince/tools/polsweep2.py`, `vince/results/draft-policy-sweep-v2.8.txt`):
+  `fnc7:0.3` is still the best within 1% on all three prompts.
+- Measured the same day and **not adopted**: prompt chunks of 16,384 rows, the most the engine takes (16k / 32k / 64k:
+  3,975 / 4,099 / 4,091 tok/s against 3,996 / 4,108 / 4,111 at 12,288); `TF_GLM_PF_KDA_OVERLAP` again (4,040 against
+  4,106 at 32k); `TF_GLM_MULTI_LONE=1` (the one-stream graphs are 0-4% faster by window rows, but a lone stream then
+  moves to the pool's first rows and evicts other conversations' kept prompts: Mia's own reason for leaving it off).
+- **Where a prompt's time goes now** (`vince/results/trace-v2.8-32k.txt`, one cold 32k prompt on rank 0, 8.02 s): the
+  main stream is busy 90.9% of it; the 9.0% left is ~1,500 waits of 0.2-1.5 ms for the other ranks' rows and partials
+  (an exchange chain is two transfers of ~22 MiB a link, about 6 ms, hidden under the other half's compute except for
+  those tails); between chunks 13 ms. By kernel: routed experts 34%, the dense FP8 projections 21%, the KDA
+  recurrence 12.3% (hand-written for 32-row sub-chunks, on a third of the GPU), the experts' combine 7.3%, MSA 6.5%.
+- **Where a decode round's time goes** (`vince/results/decode-diag-v2.7.txt`): 26.0 ms = the verify forward 22.7 +
+  the DFlash2 block 2.4 + the round's message 0.4; the host adds nothing. A decode gather waits 9-10 polls (about a
+  microsecond each) for a neighbour's rows and 12-15 for the rank across the ring, on every rank alike: no rank lags,
+  the rank across is one relay hop later.
+- Gate (the dev image of the same sources, `vince/results/checks-v2.8-dev-image.txt`, then the recipe's image): one
+  prompt alone 3,884 / 3,988 / 4,113 tok/s at 8k / 16k / 32k; decode one request 73.3 prose / 97.9 code whole
+  request, 26.2 ms a round, first token of a short prompt in 90 ms; 2 / 4 / 8 cold prompts of 8k 3,885 / 3,885 /
+  3,878; a 32k prompt beside a reply 2,847 tok/s with the reply at 19 tok/s; decode at 2 / 4 / 8 requests 100.0 /
+  137.0 / 176.1; tool checks 14 of 14 and 175 of 175; the 195k needle correct in 48.7 s; peak 70 C.
+  The gate's own decode reading, taken right after four minutes of mixed-load checks, was 70.8 / 95.4 and read
+  73.3 / 97.9 a few minutes later on the same server: one-request decode can read up to 3% low for a minute or two
+  after heavy load (not reproduced on purpose; the same spread explains v2.7's 73.5 against the morning's 74.4).
+- Tools: `vince/tools/ask.py` (one request: first token, rounds, ms a round from the server's counters),
+  `pf_trace_an.py` and `pf_main_gaps.py` (the trace analysis). `vince/build-image.sh` and the staging now keep the
+  CUDA sources' file times, so a first start of a new image does not rebuild extensions a seeded cache already has.
+
+## Vince GLM5.3 Flash v2.7 (2026-11-16): a start in half the time, prompts that arrive while the server is busy, the tool-call parser
+
+Image `tensorfold-glm53:vince-v2.7` (overlay label `dadf8d0f7efa`; not published on its own, v2.8 carries it). No reply changes:
+`vince/check.sh` gives ALL IDENTICAL, CONCURRENT == SOLO and the new BESIDE A WRITER == SOLO against v2.5's saved
+replies. Measured on 2026-11-16 at the 2,200 MHz GPU clock cap, same day as a fresh v2.5 baseline after a power-on
+(`vince/results/checks-v2.5-after-power-on.txt`, `checks-v2.7-recipe-start.txt`).
+
+- **The start takes 161 s instead of 309.** Rank 0 loaded the vision tower with a move to the GPU straight from the
+  mapped checkpoint file; its tensors sit at file offsets that are not 64-byte aligned, and on a DGX Spark that move
+  runs at about 5 MiB/s (96 MiB in 14.4 s; the same bytes from a copy: 0.02 s). 151 s of every start went there, with
+  the other three ranks waiting. One `.clone()` in `vision/glm.py`; the values are the same. The first start after
+  an update still builds the CUDA extensions once (240 s). The line is TensorFold's own, so the fix is worth offering
+  upstream.
+- **Cold prompts that arrive together** (`TF_GLM_PF_GROUP_ROWS=1536`, new). A chunk shared by several prompts runs
+  without the two-halves split and the own-row DSA front, which serve one prompt's chunks only, so sharing pays for
+  short prompts (a forward that short is mostly fixed cost) and cost long ones a quarter of their speed. Now only
+  prompts with at most 1,536 rows to their next stop share a chunk; a longer one fills alone, and the prompt with the
+  fewest rows left goes before the oldest when it has at most half its rows left, twice in a row at most. `conc_bench`
+  prefill at 1 / 2 / 4 / 8 prompts of 8k: 3,858 / 3,896 / 3,895 / 3,896 tok/s (v2.5 the same morning: 3,866 / 3,061 /
+  3,085 / 3,097). Four prompts of 8k: the first has its first token at 2.2 s instead of 7.9 s. A 16k prompt with three
+  512-token ones behind it: the short ones answer at 2.8 s. Prompts of 512 and 1,024 tokens share as before.
+- **A prompt that arrives while a reply is being written** (`TF_GLM_PF_BUSY_ROWS=12288`, new, and `FILL_BUDGET_MS=100`,
+  was 200). Such a prompt filled in 1,024-row chunks, a size from before the layer-sliced fills: about 2,200 tok/s
+  where a full chunk runs 4,100. It now fills in full chunks, a few layers (about 100 ms) at a time between the
+  reply's rounds. A 32k prompt beside a story being written: 2,238 -> 2,832 tok/s, while the story keeps 19 tok/s
+  instead of 11; an 8k prompt: 2,033 -> 2,752, the story 17 -> 24; a 2k prompt: level, the story 29 -> 35
+  (`vince/tools/mixed.py`; the sweep of chunk rows and slice lengths is in `vince/results/busy-sweep-v2.7.txt`).
+  Background prompts (session titles) keep the 1,024-row chunks.
+- **Tool-call parser** (the work parked as v2.6 on 2026-11-12, after the rules of Mia's AI Lab's
+  GLM-5.3-Flash-DGX-Sparks-1104 patches 0103, 0105, 0111 and 0116, written for this engine's Python parser): a
+  parameter without a type takes the object or array the model wrote instead of its text; a call after prose that
+  quotes `<tool_call>` is the call; `TF_GLM_TOOL_CALL_GUARD=1` (off by default) keeps call markup out of a reply
+  when the request could not have taken the call; one log line for each rejected call. 175 CPU cases
+  (`vince/tools/test_tool_calls.py`), 14 live ones (`vince/tools/toolcheck_live.py`), tool-eval-bench seed 42: 96, as
+  v2.5 (2026-11-12).
+- Unchanged, re-measured: one prompt alone 3,884 / 3,993 / 4,108 tok/s at 8k / 16k / 32k (v2.5: 3,903 / 4,009 /
+  4,113); decode one request 73.5 prose / 98.3 code whole request, sparkDash's protocol 90.9 (v2.5 right after the
+  power-on: 74.4 / 99.0 and 91.9; its earlier starts 72.9-73.3 / 97.9-98.0: the decode kernels are the same files in
+  both images, so this is taken as start-to-start spread, to be checked at the next power-on); decode at 2 / 4 / 8
+  requests 100.7 / 138.7 / 176.7 (100.7 / 138.5 / 176.4); quality 15/60, 19/19, 40/40; the 195k needle correct in
+  48.7 s; a quoted file 326 tok/s, an edited one 314; no thermal slowdown, 13-18 GiB free on each Spark after the run.
+- Checks: `vince/check.sh` adds "beside a writer == solo" (`mixsame.py`: each reference prompt sent while a story is
+  being written, both replies compared with their solo ones) and, with `full`, the two measurements above.
+  `tests/cpu/test_group_rows.py` runs the scheduler's real code on the CPU (which prompt's rows each chunk holds).
+  Two CPU tests that had been failing are repaired: the scheduler shell had no heat band (since v2.4), and the
+  arithmetic code has had nine choices, not seven, since v1 (FP8 activations, bf16 expert outputs).
+- For experiments, `/cache/pf-switches.json` on rank 0 also takes `busy_rows` and `fill_budget_ms`, read at each
+  prompt's start: chunk rows and slice length can be compared without a restart (rank 0 alone decides both).
+
 ## Vince GLM5.3 Flash v2.5 (2026-11-11): optional tool-call rules, off by default
 
 Image `tensorfold-glm53:vince-v2.5` (overlay label `d66a001fc237`). With the defaults every reply is v2.4's

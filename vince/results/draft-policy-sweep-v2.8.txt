@@ -1,0 +1,49 @@
+# Draft policy sweep and the drafter's quantization, 2026-11-16 12:05-12:20, v2.8, one request, greedy, thinking off,
+# 400 tokens; tok/s = tokens over the server's own decode seconds (vince/tools/polsweep2.py). Replies identical in
+# every line (same hash). "default" = fnc7:0.3.
+#
+# TF_GLM_DRAFT_QUANT=minmax (v2.8 as first saved)
+story  default          74.3 tok/s  rounds 205  tok/round 1.95  ms/round 26.3  drafted/round 1.60  accepted 59%
+story  fnc7:0.2         73.4 tok/s  rounds 198  tok/round 2.02  ms/round 27.5  drafted/round 1.98  accepted 51%
+story  fnc7:0.4         72.8 tok/s  rounds 214  tok/round 1.87  ms/round 25.7  drafted/round 1.39  accepted 62%
+story  fnc7:0.5         71.9 tok/s  rounds 220  tok/round 1.82  ms/round 25.3  drafted/round 1.27  accepted 64%
+story  fcost7:noisy     73.1 tok/s  rounds 199  tok/round 2.01  ms/round 27.5  drafted/round 1.95  accepted 51%
+story  fnc5:0.3         73.9 tok/s  rounds 207  tok/round 1.93  ms/round 26.2  drafted/round 1.58  accepted 59%
+story  f1               67.4 tok/s  rounds 244  tok/round 1.64  ms/round 24.3  drafted/round 1.00  accepted 64%
+story  f2               71.1 tok/s  rounds 205  tok/round 1.95  ms/round 27.5  drafted/round 2.00  accepted 47%
+story  f3               69.0 tok/s  rounds 191  tok/round 2.09  ms/round 30.4  drafted/round 2.98  accepted 36%
+prose  default          93.9 tok/s  rounds 141  tok/round 2.84  ms/round 30.2  drafted/round 2.70  accepted 68%
+prose  fnc7:0.2         91.7 tok/s  rounds 136  tok/round 2.94  ms/round 32.1  drafted/round 3.28  accepted 59%
+prose  fnc7:0.4         94.2 tok/s  rounds 147  tok/round 2.72  ms/round 28.9  drafted/round 2.28  accepted 75%
+prose  fnc7:0.5         92.0 tok/s  rounds 157  tok/round 2.55  ms/round 27.7  drafted/round 1.93  accepted 80%
+prose  fcost7:noisy     90.4 tok/s  rounds 142  tok/round 2.82  ms/round 31.1  drafted/round 3.00  accepted 60%
+prose  fnc5:0.3         92.9 tok/s  rounds 143  tok/round 2.80  ms/round 30.1  drafted/round 2.61  accepted 69%
+prose  f1               73.7 tok/s  rounds 221  tok/round 1.81  ms/round 24.6  drafted/round 1.00  accepted 81%
+prose  f2               85.7 tok/s  rounds 166  tok/round 2.41  ms/round 28.1  drafted/round 1.99  accepted 70%
+prose  f3               84.0 tok/s  rounds 154  tok/round 2.60  ms/round 30.9  drafted/round 2.98  accepted 53%
+code   default          99.6 tok/s  rounds 128  tok/round 3.12  ms/round 31.4  drafted/round 3.06  accepted 69%
+code   fnc7:0.2        100.5 tok/s  rounds 122  tok/round 3.28  ms/round 32.6  drafted/round 3.52  accepted 65%
+code   fnc7:0.4         98.8 tok/s  rounds 135  tok/round 2.96  ms/round 30.0  drafted/round 2.61  accepted 75%
+code   fnc7:0.5         99.0 tok/s  rounds 138  tok/round 2.90  ms/round 29.3  drafted/round 2.42  accepted 78%
+code   fcost7:noisy    100.0 tok/s  rounds 122  tok/round 3.28  ms/round 32.8  drafted/round 3.45  accepted 66%
+code   fnc5:0.3         98.7 tok/s  rounds 132  tok/round 3.03  ms/round 30.7  drafted/round 2.82  accepted 72%
+code   f1               75.1 tok/s  rounds 216  tok/round 1.85  ms/round 24.7  drafted/round 1.00  accepted 85%
+code   f2               87.8 tok/s  rounds 163  tok/round 2.45  ms/round 27.9  drafted/round 2.00  accepted 72%
+code   f3               90.7 tok/s  rounds 141  tok/round 2.84  ms/round 31.3  drafted/round 2.99  accepted 61%
+#
+# TF_GLM_DRAFT_QUANT=mse (adopted)
+story  default          74.6 tok/s  rounds 206  tok/round 1.94  ms/round 26.0  drafted/round 1.51  accepted 62%
+prose  default          95.0 tok/s  rounds 140  tok/round 2.86  ms/round 30.1  drafted/round 2.60  accepted 71%
+code   default         100.0 tok/s  rounds 129  tok/round 3.10  ms/round 31.0  drafted/round 2.91  accepted 72%
+story  f1               67.5 tok/s  rounds 243  tok/round 1.65  ms/round 24.4  drafted/round 1.00  accepted 64%
+story  f3               68.6 tok/s  rounds 192  tok/round 2.08  ms/round 30.4  drafted/round 2.98  accepted 36%
+story  fnc7:0.25        74.8 tok/s  rounds 201  tok/round 1.99  ms/round 26.6  drafted/round 1.68  accepted 59%
+story  fnc7:0.35        73.5 tok/s  rounds 213  tok/round 1.88  ms/round 25.5  drafted/round 1.38  accepted 63%
+prose  f1               74.5 tok/s  rounds 219  tok/round 1.83  ms/round 24.5  drafted/round 1.00  accepted 82%
+prose  f3               87.1 tok/s  rounds 148  tok/round 2.70  ms/round 31.0  drafted/round 2.98  accepted 57%
+prose  fnc7:0.25        94.4 tok/s  rounds 138  tok/round 2.90  ms/round 30.7  drafted/round 2.85  accepted 66%
+prose  fnc7:0.35        94.2 tok/s  rounds 144  tok/round 2.78  ms/round 29.5  drafted/round 2.40  accepted 74%
+code   f1               75.2 tok/s  rounds 217  tok/round 1.84  ms/round 24.5  drafted/round 1.00  accepted 84%
+code   f3               91.7 tok/s  rounds 140  tok/round 2.86  ms/round 31.1  drafted/round 2.99  accepted 62%
+code   fnc7:0.25       101.0 tok/s  rounds 125  tok/round 3.20  ms/round 31.7  drafted/round 3.12  accepted 70%
+code   fnc7:0.35        98.1 tok/s  rounds 134  tok/round 2.99  ms/round 30.4  drafted/round 2.74  accepted 72%

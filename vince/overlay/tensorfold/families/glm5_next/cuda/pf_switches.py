@@ -89,7 +89,13 @@ def refresh() -> None:
     if "pf8_tile_blocks" in sw:
         forward.PF8_TILE_BLOCKS = int(sw["pf8_tile_blocks"])
     NO_REUSE = bool(int(sw.get("no_reuse", 0)))
+    from . import multi as _multi     # rank 0 alone decides a chunk's rows and a slice's layers: no agreement needed
+
+    _multi.RT_BUSY_ROWS = int(sw["busy_rows"]) if "busy_rows" in sw and int(sw["busy_rows"]) >= 0 else -1
+    _multi.RT_FILL_BUDGET_MS = float(sw.get("fill_budget_ms", 0) or 0)
     print(f"[tensorfold] pf switches: shared_whole {forward.PF_SHARED_WHOLE}, fill_whole {int(hcsplit.PF_FILL_WHOLE)}, "
           f"gemm {int(pf_gemm.ENABLED)} (min rows {pf_gemm.MIN_ROWS}), kda_overlap {int(microbatch.PF_KDA_OVERLAP)}, "
           f"tap_tail {int(dflash2_multi.PF_TAP_TAIL)}, lean {int(forward.PF_LEAN)}, part16 {int(hcsplit.PF_PART16)}, "
-          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), no_reuse {int(NO_REUSE)}", flush=True)
+          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), no_reuse {int(NO_REUSE)}"
+          f"{f', busy_rows {_multi.RT_BUSY_ROWS}' if _multi.RT_BUSY_ROWS >= 0 else ''}"
+          f"{f', fill_budget_ms {_multi.RT_FILL_BUDGET_MS:g}' if _multi.RT_FILL_BUDGET_MS > 0 else ''}", flush=True)

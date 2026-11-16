@@ -8,7 +8,7 @@ import re
 import uuid
 from typing import Any
 
-from tensorfold.tool_parameters import decode_parameter, parameter_schemas
+from tensorfold.tool_parameters import decode_glm_value, decode_parameter, parameter_schemas
 
 # Tool-call rules (TF_GLM_TOOL_RULES=1): four habits GLM-5.3-Flash lacks on its own, appended to the system message of
 # every request that offers tools. TF_GLM_TOOL_RULES_TEXT replaces the text. Unset or 0: the request is rendered as sent.
@@ -54,6 +54,56 @@ def with_tool_rules(messages: Any, tools: Any) -> Any:
     else:
         return messages
     return [{**first, "content": merged}, *messages[1:]]
+
+
+# The tool-call guard (TF_GLM_TOOL_CALL_GUARD=1, or Mia's name TF_TOOL_CALL_GUARD=1; off unset): tool-call markup never reaches the client as text when the
+# request could not have taken the call. The behaviour and the switch's name are those of Mia's AI Lab's GLM recipes
+# (engine patches 0111 and 0116 of GLM-5.3-Flash-DGX-Sparks-1104), written here for this engine's Python server.
+GUARD_NOTE = ("Tools are not available for this reply. Do not write a tool call: answer in plain text from what is "
+              "already in the conversation.")
+
+
+def _switch(name: str) -> bool:
+    """A switch read under this recipe's name (TF_GLM_...) or the name Mia's recipes use (TF_...): either turns it on."""
+
+    return any(os.environ.get(n, "").strip().lower() not in ("", "0", "false", "off", "no")
+               for n in ("TF_GLM_" + name, "TF_" + name))
+
+
+def tool_call_guard() -> bool:
+    return _switch("TOOL_CALL_GUARD")
+
+
+def tool_call_debug() -> bool:
+    return _switch("TOOL_CALL_DEBUG")
+
+
+def history_called_tools(messages: Any) -> bool:
+    """Whether the conversation holds a tool call or a tool result (an agent's turn sent without its tools)."""
+
+    if not isinstance(messages, list):
+        return False
+    return any(isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls")) for m in messages)
+
+
+def with_guard_note(messages: Any, tools: Any) -> Any:
+    """The guard's closing system note on a request that offers no tools although its history called them; any other
+    request (and every request with the guard off) is returned as sent."""
+
+    if tools or not tool_call_guard() or not history_called_tools(messages):
+        return messages
+    return [*messages, {"role": "system", "content": GUARD_NOTE}]
+
+
+def log_rejected_calls(rejects: list[dict[str, Any]], *, offered: int, thinking: bool) -> None:
+    """One line for each call the server did not turn into ``tool_calls``: the reason (``unknown_tool_name``,
+    ``malformed``, ``unclosed``), the name, and what became of it; TF_GLM_TOOL_CALL_DEBUG=1 adds the envelope's text."""
+
+    for r in rejects:
+        print(f"[tensorfold] tool call rejected: {r['reason']} [{r.get('name') or ''!r}] ({offered} tools offered) "
+              f"thinking={thinking}; {r.get('fate') or 'kept as text'}", flush=True)
+        if tool_call_debug():
+            print("[tensorfold]   envelope: " + json.dumps(str(r.get("text") or "")[:1024], ensure_ascii=False), flush=True)
 
 
 def tool_spec_name(tool: dict[str, Any]) -> str:
@@ -218,8 +268,7 @@ def _parse_glm_payload(block: str, schemas: dict[str, dict[str, Any]] | None, *,
     if any("<arg_key>" in value or "<arg_value>" in value for _, value in pairs) or "<arg_value>" in _GLM_ARG_RE.sub("", rest):
         return None
     schema = (schemas or {}).get(name.lower(), {})
-    return name, {key.strip(): decode_parameter(value, schema.get(key.strip(), {}), python=False)
-                  for key, value in pairs}
+    return name, {key.strip(): decode_glm_value(value, schema, key.strip()) for key, value in pairs}
 
 
 def _parse_gemma_call(block: str) -> tuple[str, dict[str, Any]] | None:

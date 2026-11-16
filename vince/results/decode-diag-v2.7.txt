@@ -1,0 +1,74 @@
+# Decode diagnostics, 2026-11-16 10:50, v2.7s code with TF_ROCE_WAIT_STATS=1 and TF_GLM_MULTI_PROFILE=200 (a dev image).
+# roce waits: polls (about a microsecond each) a decode gather waited for each peer, by rank; the lines with tens of
+# thousands of gathers are the story, the code reply and two stories at once.
+10:50:16 idle for 600 s (requests 1 0): starting the diagnostics image
+[diag2] LIVE on tensorfold-glm53:perla-diag2 with PERLA_IMAGE=tensorfold-glm53:perla-diag2 TF_ROCE_WAIT_STATS=1 TF_GLM_START_STACKS=3 TF_GLM_MULTI_PROFILE=200 ; restart took 215 s; [start.sh] Server answered after 188s
+warm: 1 request(s), 3 tokens in 0.11 s = 26.9 tok/s; rounds +2, decode s +0.05, ms a round 25.3
+mark0: 1 request(s), 3 tokens in 0.11 s = 27.6 tok/s; rounds +2, decode s +0.05, ms a round 24.2
+story: 1 request(s), 600 tokens in 8.06 s = 74.4 tok/s; rounds +301, decode s +7.97, ms a round 26.5
+mark-after-story: 1 request(s), 3 tokens in 0.12 s = 26.0 tok/s; rounds +2, decode s +0.05, ms a round 24.3
+code: 1 request(s), 600 tokens in 5.65 s = 106.2 tok/s; rounds +170, decode s +5.55, ms a round 32.7
+mark-after-code: 1 request(s), 3 tokens in 0.11 s = 27.5 tok/s; rounds +2, decode s +0.05, ms a round 23.9
+story-x2: 2 request(s), 800 tokens in 7.15 s = 111.8 tok/s; rounds +390, decode s +13.74, ms a round 35.2
+mark-after-story-x2: 1 request(s), 3 tokens in 0.12 s = 25.4 tok/s; rounds +2, decode s +0.05, ms a round 26.7
+nodraft-idle: 1 request(s), 3 tokens in 0.11 s = 27.6 tok/s; rounds +2, decode s +0.05, ms a round 24.1
+--- rank 0
+[tensorfold] roce waits, rank 0: 87778 gathers, polls a gather: peer 1 12 (max stripe 12), peer 2 20 (max stripe 20), peer 3 11 (max stripe 11)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 443 (max stripe 444), peer 2 2886 (max stripe 2887), peer 3 1474 (max stripe 1474)
+[tensorfold] roce waits, rank 0: 194 gathers, polls a gather: peer 1 53 (max stripe 53), peer 2 70 (max stripe 70), peer 3 162 (max stripe 162)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 744 (max stripe 745), peer 2 2940 (max stripe 2941), peer 3 1756 (max stripe 1757)
+[tensorfold] roce waits, rank 0: 297 gathers, polls a gather: peer 1 10 (max stripe 10), peer 2 27 (max stripe 27), peer 3 11 (max stripe 12)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 1176 (max stripe 1177), peer 2 4420 (max stripe 4421), peer 3 2934 (max stripe 2935)
+[tensorfold] roce waits, rank 0: 297 gathers, polls a gather: peer 1 9 (max stripe 9), peer 2 19 (max stripe 19), peer 3 6 (max stripe 6)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 1324 (max stripe 1324), peer 2 4316 (max stripe 4317), peer 3 2886 (max stripe 2887)
+[tensorfold] roce waits, rank 0: 30992 gathers, polls a gather: peer 1 10 (max stripe 10), peer 2 15 (max stripe 16), peer 3 9 (max stripe 9)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 912 (max stripe 912), peer 2 4376 (max stripe 4377), peer 3 1343 (max stripe 1343)
+[tensorfold] roce waits, rank 0: 297 gathers, polls a gather: peer 1 7 (max stripe 7), peer 2 11 (max stripe 11), peer 3 12 (max stripe 12)
+[tensorfold] roce waits, rank 0: 2 gathers, polls a gather: peer 1 328 (max stripe 329), peer 2 1368 (max stripe 1370), peer 3 374 (max stripe 375)
+[tensorfold] roce waits, rank 0: 17535 gathers, polls a gather: peer 1 10 (max stripe 10), peer 2 14 (max stripe 14), peer 3 8 (max stripe 8)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 920 (max stripe 921), peer 2 3852 (max stripe 3854), peer 3 4277 (max stripe 4277)
+[tensorfold] roce waits, rank 0: 297 gathers, polls a gather: peer 1 12 (max stripe 12), peer 2 19 (max stripe 19), peer 3 18 (max stripe 18)
+[tensorfold] roce waits, rank 0: 20710 gathers, polls a gather: peer 1 10 (max stripe 10), peer 2 13 (max stripe 13), peer 3 8 (max stripe 8)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 336 (max stripe 336), peer 2 3188 (max stripe 3189), peer 3 2452 (max stripe 2453)
+[tensorfold] roce waits, rank 0: 297 gathers, polls a gather: peer 1 9 (max stripe 9), peer 2 31 (max stripe 31), peer 3 43 (max stripe 43)
+[tensorfold] roce waits, rank 0: 1 gathers, polls a gather: peer 1 2638 (max stripe 2638), peer 2 2256 (max stripe 2258), peer 3 668 (max stripe 669)
+--- rank 1
+[tensorfold] roce waits, rank 1: 87779 gathers, polls a gather: peer 0 11 (max stripe 11), peer 2 11 (max stripe 11), peer 3 19 (max stripe 19)
+[tensorfold] roce waits, rank 1: 195 gathers, polls a gather: peer 0 13 (max stripe 13), peer 2 35 (max stripe 35), peer 3 132 (max stripe 133)
+[tensorfold] roce waits, rank 1: 298 gathers, polls a gather: peer 0 21 (max stripe 21), peer 2 32 (max stripe 32), peer 3 23 (max stripe 25)
+[tensorfold] roce waits, rank 1: 298 gathers, polls a gather: peer 0 17 (max stripe 17), peer 2 22 (max stripe 22), peer 3 16 (max stripe 16)
+[tensorfold] roce waits, rank 1: 30993 gathers, polls a gather: peer 0 9 (max stripe 9), peer 2 10 (max stripe 10), peer 3 13 (max stripe 14)
+[tensorfold] roce waits, rank 1: 299 gathers, polls a gather: peer 0 29 (max stripe 29), peer 2 16 (max stripe 16), peer 3 21 (max stripe 21)
+[tensorfold] roce waits, rank 1: 17536 gathers, polls a gather: peer 0 9 (max stripe 9), peer 2 9 (max stripe 9), peer 3 12 (max stripe 12)
+[tensorfold] roce waits, rank 1: 299 gathers, polls a gather: peer 0 12 (max stripe 12), peer 2 17 (max stripe 17), peer 3 25 (max stripe 26)
+[tensorfold] roce waits, rank 1: 20709 gathers, polls a gather: peer 0 9 (max stripe 10), peer 2 8 (max stripe 8), peer 3 11 (max stripe 12)
+[tensorfold] roce waits, rank 1: 298 gathers, polls a gather: peer 0 20 (max stripe 20), peer 2 25 (max stripe 26), peer 3 52 (max stripe 52)
+--- rank 2
+[tensorfold] roce waits, rank 2: 87779 gathers, polls a gather: peer 0 19 (max stripe 19), peer 1 12 (max stripe 13), peer 3 11 (max stripe 11)
+[tensorfold] roce waits, rank 2: 195 gathers, polls a gather: peer 0 19 (max stripe 20), peer 1 12 (max stripe 13), peer 3 97 (max stripe 97)
+[tensorfold] roce waits, rank 2: 298 gathers, polls a gather: peer 0 21 (max stripe 22), peer 1 7 (max stripe 7), peer 3 10 (max stripe 11)
+[tensorfold] roce waits, rank 2: 298 gathers, polls a gather: peer 0 19 (max stripe 20), peer 1 6 (max stripe 6), peer 3 5 (max stripe 5)
+[tensorfold] roce waits, rank 2: 30993 gathers, polls a gather: peer 0 12 (max stripe 13), peer 1 9 (max stripe 9), peer 3 9 (max stripe 9)
+[tensorfold] roce waits, rank 2: 299 gathers, polls a gather: peer 0 34 (max stripe 35), peer 1 10 (max stripe 10), peer 3 13 (max stripe 13)
+[tensorfold] roce waits, rank 2: 17536 gathers, polls a gather: peer 0 12 (max stripe 12), peer 1 8 (max stripe 8), peer 3 8 (max stripe 8)
+[tensorfold] roce waits, rank 2: 299 gathers, polls a gather: peer 0 17 (max stripe 17), peer 1 7 (max stripe 7), peer 3 15 (max stripe 15)
+[tensorfold] roce waits, rank 2: 20709 gathers, polls a gather: peer 0 12 (max stripe 13), peer 1 9 (max stripe 9), peer 3 8 (max stripe 8)
+[tensorfold] roce waits, rank 2: 298 gathers, polls a gather: peer 0 18 (max stripe 18), peer 1 7 (max stripe 7), peer 3 41 (max stripe 41)
+--- rank 3
+[tensorfold] roce waits, rank 3: 87779 gathers, polls a gather: peer 0 13 (max stripe 13), peer 1 22 (max stripe 22), peer 2 14 (max stripe 14)
+[tensorfold] roce waits, rank 3: 195 gathers, polls a gather: peer 0 12 (max stripe 12), peer 1 13 (max stripe 13), peer 2 24 (max stripe 24)
+[tensorfold] roce waits, rank 3: 298 gathers, polls a gather: peer 0 21 (max stripe 21), peer 1 15 (max stripe 16), peer 2 28 (max stripe 29)
+[tensorfold] roce waits, rank 3: 298 gathers, polls a gather: peer 0 19 (max stripe 19), peer 1 16 (max stripe 16), peer 2 22 (max stripe 22)
+[tensorfold] roce waits, rank 3: 30993 gathers, polls a gather: peer 0 10 (max stripe 10), peer 1 15 (max stripe 15), peer 2 12 (max stripe 12)
+[tensorfold] roce waits, rank 3: 299 gathers, polls a gather: peer 0 31 (max stripe 31), peer 1 16 (max stripe 16), peer 2 15 (max stripe 15)
+[tensorfold] roce waits, rank 3: 17536 gathers, polls a gather: peer 0 10 (max stripe 10), peer 1 13 (max stripe 14), peer 2 11 (max stripe 11)
+[tensorfold] roce waits, rank 3: 299 gathers, polls a gather: peer 0 13 (max stripe 13), peer 1 13 (max stripe 14), peer 2 14 (max stripe 14)
+[tensorfold] roce waits, rank 3: 20709 gathers, polls a gather: peer 0 10 (max stripe 10), peer 1 14 (max stripe 14), peer 2 10 (max stripe 10)
+[tensorfold] roce waits, rank 3: 298 gathers, polls a gather: peer 0 15 (max stripe 15), peer 1 16 (max stripe 16), peer 2 29 (max stripe 29)
+[tensorfold] multi profile: a lone stream's verify window ms, one-stream graphs vs batched graphs, by rows: 1: 16.40 vs 16.73, 2: 20.49 vs 20.42, 3: 24.35 vs 24.16, 4: 28.04 vs 28.18, 5: 29.69 vs 30.99, 6: 32.46 vs 33.99, 7: 34.53 vs 35.10, 8: 37.16 vs 37.55, 16: 52.29 vs 53.26, 32: 76.18 vs 77.12
+[tensorfold] multi profile (batched), 200 rounds: 1.00 streams, 2.6 rows (1.6 drafted), 1.93 tokens a round; ms a round: wall 26.0 = plan 0.0 + message 0.4 + propose 2.4 + verify 0.1 + sample 22.8 + accept 0.0 + commit 0.1 + taps 0.1 + emit 0.0 + other 0.0; verify GPU 22.7; 74.2 tok/s in rounds; prompt chunks 4 (313 ms, 1.0% of 31.6 s)
+[tensorfold] multi profile (batched), 200 rounds: 1.00 streams, 3.1 rows (2.1 drafted), 2.36 tokens a round; ms a round: wall 27.8 = plan 0.0 + message 0.4 + propose 2.4 + verify 0.1 + sample 24.6 + accept 0.0 + commit 0.1 + taps 0.1 + emit 0.0 + other 0.0; verify GPU 24.5; 85.0 tok/s in rounds; prompt chunks 2 (158 ms, 2.7% of 5.9 s)
+[tensorfold] multi profile (batched), 200 rounds: 1.60 streams, 5.4 rows (3.8 drafted), 4.25 tokens a round; ms a round: wall 35.7 = plan 0.0 + message 0.5 + propose 2.7 + verify 0.1 + sample 32.1 + accept 0.0 + commit 0.1 + taps 0.1 + emit 0.0 + other 0.0; verify GPU 31.9; 119.0 tok/s in rounds; prompt chunks 2 (174 ms, 2.3% of 7.5 s)
+10:54:45 measurements done: putting the serving recipe back
+serving recipe restored: tensorfold-glm53:vince-v2.7
+10:57:53 END: tensorfold-glm53:vince-v2.7 Up 2 minutes

@@ -1,0 +1,44 @@
+=== same  11:38:55  temps C [51, 51, 50, 53] clocks [2190, 2190, 2190, 2190]
+think: 35 prompt tokens (0 cached), 320 out, 2.9 s
+same short
+same doc6k
+same doc20k
+same doc33k
+same think
+ALL IDENTICAL
+    done 11:39:20, server requests so far 6
+=== conc  11:39:35  temps C [53, 53, 51, 55] clocks [2190, 2190, 2190, 2190]
+short same 5.4 s {'cached_tokens': 0}
+doc6k same 11.4 s {'cached_tokens': 0}
+doc20k same 19.7 s {'cached_tokens': 0}
+doc33k same 24.5 s {'cached_tokens': 0}
+think same 10.8 s {'cached_tokens': 0}
+CONCURRENT == SOLO
+    done 11:40:01, server requests so far 11
+=== mixsame  11:40:16  temps C [54, 53, 52, 56] clocks [2190, 2190, 2190, 2190]
+short: same as solo (1.8 s beside 1 writing stream), story same
+doc6k: same as solo (3.8 s beside 1 writing stream), story same
+doc20k: same as solo (10.9 s beside 1 writing stream), story same
+doc33k: same as solo (14.2 s beside 1 writing stream), story same
+think: same as solo (3.9 s beside 1 writing stream), story same
+BESIDE A WRITER == SOLO
+    done 11:42:34, server requests so far 22
+=== decode  11:42:49  temps C [55, 55, 54, 59] clocks [2190, 2190, 2190, 2190]
+decode prose: median 73.2 tok/s (72.6, 73.4, 73.2)
+decode code: median 97.7 tok/s (97.7, 97.5, 97.7)
+    done 11:43:18, server requests so far 28
+=== prefill  11:43:33  temps C [54, 54, 53, 58] clocks [2190, 2190, 2190, 2190]
+== size 8192: median 3,886 tok/s (min 3,879, max 3,889, n 3)
+== size 16384: median 3,994 tok/s (min 3,988, max 3,998, n 3)
+== size 32768: median 4,104 tok/s (min 4,102, max 4,108, n 3)
+discarded 0 runs other requests got into; peak C [70, 66, 64, 73], MHz [2190, 2190, 2190, 2190], cooling waits 0 s, thermal slowdown added ms [0, 0, 0, 0]
+    done 11:44:35, server requests so far 38
+=== tool  11:44:50  temps C [55, 55, 53, 57] clocks [2190, 2190, 2190, 2190]
+PASS guard off: no tools sent: no call is returned [streamed]
+note tool_choice "none" [streamed]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+PASS guard off: tool_choice "none": no call is returned [streamed]
+14 passed, 0 failed
+tool call add_tags({"doc_id": 42, "tags": ["urgent", "finance", "q3"]})
+toolcheck: OK: tags is a JSON array
+    done 11:44:55, server requests so far 51
+=== END 11:44:55  temps C [61, 60, 56, 62] clocks [2184, 2190, 2184, 2190]

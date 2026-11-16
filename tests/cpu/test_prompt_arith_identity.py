@@ -37,13 +37,16 @@ def switch(monkeypatch):
         else:
             module, attr = {"msa": (msa, "ENABLED"), "onepass": (latent, "SPARSE_ONEPASS"),
                             "latent_mma": (latent, "PROMPT_MMA"), "hc_mma": (glue, "HC_MMA"),
-                            "kda": (kda, "CHUNKED")}[name]
+                            "kda": (kda, "CHUNKED"), "pf_fp8": (forward, "PF_FP8"),
+                            "pf_ey16": (forward, "PF_EY16")}[name]
             monkeypatch.setattr(module, attr, on)
         return {}
     return put
 
 
-CHOICES = ["partials", "msa", "exl3", "onepass", "latent_mma", "hc_mma", "kda"]
+# this recipe's fast mode adds two choices to the code (v1): FP8 activations for the dense prompt projections
+# (TF_GLM_PF_FP8) and the routed experts' prompt outputs as bf16 (TF_GLM_PF_EY16)
+CHOICES = ["partials", "msa", "exl3", "onepass", "latent_mma", "hc_mma", "kda", "pf_fp8", "pf_ey16"]
 
 
 def test_code_is_ints_one_a_choice():

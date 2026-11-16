@@ -1,8 +1,188 @@
 diff --git a/tensorfold/cuda/reply_text.py b/tensorfold/cuda/reply_text.py
-index 55ccf2f..66e6d7d 100644
+index 55ccf2f..cfeba1e 100644
 --- a/tensorfold/cuda/reply_text.py
 +++ b/tensorfold/cuda/reply_text.py
-@@ -380,12 +380,17 @@ class GlmCallStreamer:
+@@ -13,7 +13,8 @@ from typing import Any
+ 
+ from tensorfold.server.stopping import StopPolicy
+ from tensorfold.server.tools import _GLM_NAME_RE as _GLM_NAME, parse_glm_tool_call_block
+-from tensorfold.tool_parameters import decode_parameter, nullable_text, parameter_schemas, typed_parameter
++from tensorfold.tool_parameters import (decode_parameter, decode_untyped, nullable_text, parameter_schemas,
++                                        typed_parameter, untyped_parameter)
+ 
+ _CALL_OPEN, _CALL_CLOSE = "<tool_call>", "</tool_call>"
+ _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL)
+@@ -101,62 +102,111 @@ def _tool_name(tool: dict[str, Any]) -> str:
+     return str((fn or tool).get("name") or "").strip() if isinstance(tool, dict) else ""
+ 
+ 
+-def parse_tool_calls(text: str, tools: list[dict[str, Any]], *, max_calls: int | None = None) -> tuple[str, list[dict[str, Any]] | None]:
+-    """Qwen ``<function=name><parameter=k>v</parameter></function>``, GLM ``name<arg_key>..`` or JSON calls."""
++def _read_call(block: str, tools: list[dict[str, Any]], schemas: dict[str, dict[str, Any]], strict: bool) -> tuple[Any, Any]:
++    """(name, arguments) of the call a ``<tool_call>`` block holds, or (None, {}) when it is not a call."""
++
++    name, args = None, {}
++    try:
++        payload = json.loads(block)
++        if isinstance(payload, dict):
++            fn = payload.get("function") if isinstance(payload.get("function"), dict) else payload
++            name = fn.get("name")
++            args = fn.get("arguments", fn.get("parameters", {}))
++            if isinstance(args, str):
++                args = json.loads(args) if args.strip() else {}
++    except (json.JSONDecodeError, AttributeError):
++        m = _TOOL_FUNCTION_BLOCK_RE.match(block)
++        if m:
++            if strict and _TOOL_PARAMETER_BLOCK_RE.sub("", m.group(2)).strip():
++                return None, {}
++            name = m.group(1).strip()
++            # typed parameters (array, object, number...) decode per the tool's schema, as the Mac server does
++            props = schemas.get(name.lower(), {})
++            args = {key: decode_parameter(value, props.get(key, {}))
++                    for key, value in ((p.group(1).strip(), p.group(2))
++                                       for p in _TOOL_PARAMETER_BLOCK_RE.finditer(m.group(2)))}
++        else:
++            glm = parse_glm_tool_call_block(repair_glm_keys(block), tools, complete=strict)
++            if glm is not None:
++                name, args = glm
++    return (name, args) if isinstance(name, str) and name.strip() else (None, {})
++
++
++def _inside_value(before: str) -> bool:
++    """Whether the text from a call's opener up to a later opener leaves a value open (an unbalanced ``{``, an open
++    ``<arg_value>`` or ``<parameter=``): the later opener is then quoted inside the call, and never read as a call."""
++
++    return (before.count("{") > before.count("}") or before.count("<arg_value>") > before.count("</arg_value>")
++            or before.lower().count("<parameter=") > before.lower().count("</parameter>"))
++
++
++def parse_tool_calls(text: str, tools: list[dict[str, Any]], *, max_calls: int | None = None, guard: bool = False,
++                     rejects: list[dict[str, Any]] | None = None) -> tuple[str, list[dict[str, Any]] | None]:
++    """Qwen ``<function=name><parameter=k>v</parameter></function>``, GLM ``name<arg_key>..`` or JSON calls.
++
++    A block that is not a call to an offered tool stays in the text. When such a block holds a later ``<tool_call>``
++    opener outside any open value (prose that quotes the markup, then the call), the read starts again at that opener,
++    so the call after the prose is the call. ``guard`` hides well-formed calls to tools the request did not offer,
++    unless that would leave the reply with no text and no call. ``rejects`` collects what was not turned into a call:
++    ``{"reason", "name", "text", "fate"}``. (The retry and the guard follow Mia's AI Lab's GLM recipes: engine
++    patches 0103, 0111 and 0116 of GLM-5.3-Flash-DGX-Sparks-1104.)"""
+ 
+     if not tools:
+         return text, None
+     known = {_tool_name(t).lower(): _tool_name(t) for t in tools}
+     schemas = parameter_schemas(tools)
++    strict = max_calls is not None
+     calls: list[dict[str, Any]] = []
+     residue: list[str] = []
+-    cursor = 0
+-    for match in _TOOL_CALL_BLOCK_RE.finditer(text):
+-        residue.append(text[cursor:match.start()])
+-        cursor = match.end()
+-        if max_calls is not None and len(calls) >= max_calls:
++    found: list[dict[str, Any]] = []
++    cursor = pos = 0
++    while (match := _TOOL_CALL_BLOCK_RE.search(text, pos)) is not None:
++        start, end = match.start(), match.end()
++        if strict and len(calls) >= max_calls:
++            residue.append(text[cursor:start])
++            cursor = pos = end
+             continue
+-        block = match.group(1).strip()
+-        name, args = None, {}
+-        try:
+-            payload = json.loads(block)
+-            if isinstance(payload, dict):
+-                fn = payload.get("function") if isinstance(payload.get("function"), dict) else payload
+-                name = fn.get("name")
+-                args = fn.get("arguments", fn.get("parameters", {}))
+-                if isinstance(args, str):
+-                    args = json.loads(args) if args.strip() else {}
+-        except (json.JSONDecodeError, AttributeError):
+-            m = _TOOL_FUNCTION_BLOCK_RE.match(block)
+-            if m:
+-                if max_calls is not None and _TOOL_PARAMETER_BLOCK_RE.sub("", m.group(2)).strip():
+-                    continue
+-                name = m.group(1).strip()
+-                # typed parameters (array, object, number...) decode per the tool's schema, as the Mac server does
+-                props = schemas.get(name.lower(), {})
+-                args = {key: decode_parameter(value, props.get(key, {}))
+-                        for key, value in ((p.group(1).strip(), p.group(2))
+-                                           for p in _TOOL_PARAMETER_BLOCK_RE.finditer(m.group(2)))}
+-            else:
+-                glm = parse_glm_tool_call_block(repair_glm_keys(block), tools, complete=max_calls is not None)
+-                if glm is not None:
+-                    name, args = glm
+-        if not name or str(name).lower() not in known:
+-            if max_calls is None:
+-                residue.append(match.group(0))
+-            continue
+-        if max_calls is not None:
++        name, args = _read_call(match.group(1).strip(), tools, schemas, strict)
++        offered = name is not None and name.lower() in known
++        if strict and offered:
+             try:
+                 if not isinstance(args, dict):
+-                    continue
++                    raise TypeError
+                 json.dumps(args, allow_nan=False)
+             except (ValueError, TypeError):
++                offered, name = False, None
++        if not offered:
++            inner = text.find(_CALL_OPEN, start + len(_CALL_OPEN), end)
++            if inner >= 0 and not _inside_value(text[start + len(_CALL_OPEN):inner]):
++                pos = inner                     # prose that quoted the opener: the call may begin at the later one
+                 continue
++            residue.append(text[cursor:start])
++            cursor = pos = end
++            reject = {"reason": "unknown_tool_name" if name is not None else "malformed", "name": name or "",
++                      "text": match.group(0), "fate": "kept as text"}
++            found.append(reject)
++            if strict:
++                reject["fate"] = "dropped (one call a reply)"
++            elif guard and name is not None:
++                reject["fate"] = "hidden (guard)"
++            else:
++                residue.append(match.group(0))
++            continue
++        residue.append(text[cursor:start])
++        cursor = pos = end
+         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+-                      "function": {"name": known[str(name).lower()],
++                      "function": {"name": known[name.lower()],
+                                    "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}})
+     residue.append(text[cursor:])
+-    return "".join(residue).strip(), calls or None
++    content = "".join(residue).strip()
++    if guard and not strict and not content and not calls and any(r["fate"].startswith("hidden") for r in found):
++        # hiding would leave an empty reply, which an agent reads as a failed generation and retries: they stay
++        content, calls_ = parse_tool_calls(text, tools, max_calls=max_calls, rejects=found[:0])
++        for r in found:
++            r["fate"] = "kept as text (the reply would be empty)"
++    if rejects is not None:
++        rejects.extend(found)
++    return content, calls or None
+ 
+ 
+ _THINK_CLOSE = "</think>"
+@@ -296,6 +346,7 @@ class GlmCallStreamer:
+         self.schema: dict[str, Any] = {}               # the current call's parameter schemas
+         self.value_schema: dict[str, Any] | None = None     # the current typed value's schema, None for text
+         self.maybe_null = False                         # a nullable text value that may still be ``null``: held
++        self.untyped = False                            # the current value's parameter is declared without a type
+         self.sent = 0                                   # calls sent whole (the last one may still be open)
+ 
+     def _args(self, out: list[dict[str, Any]], piece: str) -> None:
+@@ -372,7 +423,8 @@ class GlmCallStreamer:
+                     continue
+                 key = rest[:end].strip()
+                 schema = self.schema.get(key, {})
+-                self.value_schema = schema if typed_parameter(schema) else None
++                self.untyped = untyped_parameter(self.schema, key)      # an object or array, else text: read whole
++                self.value_schema = schema if typed_parameter(schema) or self.untyped else None
+                 self.maybe_null = self.value_schema is None and nullable_text(schema)
+                 opened = "{" if not self.calls[-1]["function"]["arguments"] else ","
+                 quote = "" if self.value_schema is not None or self.maybe_null else '"'
+@@ -380,12 +432,18 @@ class GlmCallStreamer:
                  self.pos, self.state = self.pos + opens.end(), "value"
              elif self.state == "value":
                  end = rest.find(_VALUE_END)
@@ -14,14 +194,16 @@ index 55ccf2f..66e6d7d 100644
                  if self.value_schema is not None:       # typed: decoded whole, as the end parser does
                      if end < 0:
                          return out
-                     self._args(out, _json(decode_parameter(rest[:end], self.value_schema, python=False)))
+-                    self._args(out, _json(decode_parameter(rest[:end], self.value_schema, python=False)))
++                    self._args(out, _json(decode_untyped(rest[:end]) if self.untyped
++                                          else decode_parameter(rest[:end], self.value_schema, python=False)))
                  elif self.maybe_null:                   # text or null: held while it may still be ``null``
 -                    written = rest[:end] if end >= 0 else rest[:len(rest) - _partial_tag(rest, _VALUE_END)]
 +                    written = rest[:end] if end >= 0 else rest[:len(rest) - max(_partial_tag(rest, _VALUE_END), _partial_tag(rest, _KEY))]
                      if end >= 0 and written == "null":
                          self._args(out, "null")
                      elif end < 0 and "null".startswith(written):
-@@ -395,7 +400,7 @@ class GlmCallStreamer:
+@@ -395,7 +453,7 @@ class GlmCallStreamer:
                          self.maybe_null = False
                          continue
                  else:                                   # text: as it arrives, less a tail that may begin the closer
@@ -31,26 +213,72 @@ index 55ccf2f..66e6d7d 100644
                      if piece:
                          self._args(out, piece)
 diff --git a/tensorfold/cuda/server.py b/tensorfold/cuda/server.py
-index 0217b27..f4b031e 100644
+index 0217b27..41d4aad 100644
 --- a/tensorfold/cuda/server.py
 +++ b/tensorfold/cuda/server.py
-@@ -22,7 +22,7 @@ from tensorfold.server.tool_policy import ToolCallPolicy
+@@ -22,7 +22,8 @@ from tensorfold.server.tool_policy import ToolCallPolicy
  from tensorfold.engine.call_gate import CallGate, ThinkBudget, call_format, generate_gated
  from tensorfold.engine.loop_guard import LoopGuard
  from tensorfold.engine.tool_draft import ToolCallStreamer
 -from tensorfold.server.tools import active_tool_specs, tool_choice_requires_call
-+from tensorfold.server.tools import active_tool_specs, tool_choice_requires_call, with_tool_rules
++from tensorfold.server.tools import (active_tool_specs, history_called_tools, log_rejected_calls, tool_call_guard,
++                                     tool_choice_requires_call, with_guard_note, with_tool_rules)
  
  from tensorfold.cuda import health
  from tensorfold.cuda.chat_template import ChatTemplate
-@@ -216,6 +216,7 @@ class App:
+@@ -216,6 +217,8 @@ class App:
              from tensorfold.server.prompts import has_images, prepare_images, tool_media_parts
  
              def render(messages: list[dict[str, Any]], **images: bool) -> str:   # text renders as it always has
 +                messages = with_tool_rules(messages, tools)     # TF_GLM_TOOL_RULES: off unless set
++                messages = with_guard_note(messages, tools)     # TF_GLM_TOOL_CALL_GUARD: off unless set
                  try:
                      return self.template.render(messages, tools=tools, enable_thinking=thinking, extra=kwargs,
                                                  **images)
+@@ -371,6 +374,9 @@ class App:
+         prompt, max_tokens = prepared.prompt, prepared.max_tokens
+         tools, thinking = prepared.tools, prepared.thinking
+         policy = ToolCallPolicy(body)
++        # TF_GLM_TOOL_CALL_GUARD=1: tool-call markup the request could not have taken never reaches the client as text
++        call_guard = tool_call_guard()
++        guard_bare = call_guard and chat and not tools and history_called_tools(body.get("messages"))
+         sampling = prepared.sampling
+         # end tokens end the reply and stay out of its text, unless it asks ignore_eos of an engine that reads it
+         takes_stop_eos = "stop_eos" in inspect.signature(self.engine.generate).parameters
+@@ -417,6 +423,8 @@ class App:
+             if tools:
+                 answer = (policy.content(answer, finished=finished) if policy.single
+                           else hide_tool_calls(answer, finished=finished))
++            elif guard_bare:
++                answer = hide_tool_calls(answer, finished=finished)
+             return reasoning, answer, raw
+ 
+         serving: list[Any] = [None]
+@@ -607,7 +615,12 @@ class App:
+         raw_text = self.tok.decode([t for t in out if t not in ends], skip_special_tokens=False)
+         text = stops.visible(raw_text) + closing[0]
+         raw_answer = split(text, True)[1]
+-        content, calls = parse_tool_calls(raw_answer, tools, max_calls=policy.max_calls) if tools else (answer, None)
++        rejects: list[dict[str, Any]] = []
++        content, calls = (parse_tool_calls(raw_answer, tools, max_calls=policy.max_calls, guard=call_guard,
++                                           rejects=rejects)
++                          if tools else (answer, None))
++        if guard_bare and (hidden := raw_answer.count("<tool_call>")):
++            rejects += [{"reason": "no_tools_offered", "name": "", "text": raw_answer, "fate": "hidden (guard)"}] * hidden
+         content = policy.content(content) if tools else content
+         call_deltas, streamed = [], 0
+         # the calls streamed as sent, then any the streamer did not follow; calls held in the think block to the end
+@@ -622,7 +635,10 @@ class App:
+         if cut:
+             content = answer.strip()
+         elif tools and not ended and (at := content.rfind("<tool_call>")) >= 0 and "</tool_call>" not in content[at:]:
++            rejects.append({"reason": "unclosed", "name": "", "text": content[at:], "fate": "cut (the token limit)"})
+             content, cut = content[:at].rstrip(), True     # the same for the end parser: an unclosed call is cut text
++        if rejects:
++            log_rejected_calls(rejects, offered=len(tools), thinking=bool(thinking))
+         tail = content[sent["content"]:] if content.startswith(answer[:sent["content"]]) else ""
+         if tail:
+             final["content"] = tail
 diff --git a/tensorfold/families/glm5_next/__init__.py b/tensorfold/families/glm5_next/__init__.py
 index 36f686b..2b113db 100644
 --- a/tensorfold/families/glm5_next/__init__.py
@@ -204,6 +432,21 @@ index 9998a2e..acc9d74 100644
      with prof.timed("commit"):
          commit(w, st, b, R, R)
      return out
+diff --git a/tensorfold/families/glm5_next/cuda/dflash2.py b/tensorfold/families/glm5_next/cuda/dflash2.py
+index 875212d..e4bb375 100644
+--- a/tensorfold/families/glm5_next/cuda/dflash2.py
++++ b/tensorfold/families/glm5_next/cuda/dflash2.py
+@@ -268,7 +268,9 @@ class Drafter:
+         dev = self.dev
+ 
+         def gpu(t: torch.Tensor) -> torch.Tensor:
+-            return t.to(dev, torch.bfloat16).contiguous()
++            # a copy first: a move to the GPU straight from the mapped checkpoint file crawls on a DGX Spark (51 s of
++            # a start went into these tensors, 33 s into fc.weight alone; vision/glm.py has the same case)
++            return t.clone().to(dev, torch.bfloat16).contiguous()
+ 
+         quantize4 = _quantize4
+ 
 diff --git a/tensorfold/families/glm5_next/cuda/dflash2_multi.py b/tensorfold/families/glm5_next/cuda/dflash2_multi.py
 index e7b069a..4622f2b 100644
 --- a/tensorfold/families/glm5_next/cuda/dflash2_multi.py
@@ -244,6 +487,23 @@ index e7b069a..4622f2b 100644
  @dataclass
  class DraftRequest:
      """One stream's draft for a round: ``Drafter.propose``'s arguments with the stream's context."""
+diff --git a/tensorfold/families/glm5_next/cuda/engine.py b/tensorfold/families/glm5_next/cuda/engine.py
+index 1fc3089..eb7aab0 100644
+--- a/tensorfold/families/glm5_next/cuda/engine.py
++++ b/tensorfold/families/glm5_next/cuda/engine.py
+@@ -896,8 +896,10 @@ class GlmEngine:
+                 print(f"[tensorfold] --parallel {parallel}: up to {parallel} requests decode together, their caches "
+                       f"in one pool of {pool_rows} tokens (each up to {self.limit}), their verify windows "
+                       f"{self.multi.window} rows together (TF_GLM_MULTI_WINDOW); DFlash2 drafts, prompt chunks of "
+-                      f"{self.multi.fill_rows} rows while others decode (TF_GLM_FILL_ROWS, TF_GLM_FILL_SHARE "
+-                      f"{self.multi.share:g}){'; waiting prompts share prompt chunks (TF_GLM_MULTI_PREFILL)' if self.multi.group else ''}; "
++                      f"{self.multi._busy_rows()} rows while others decode (TF_GLM_PF_BUSY_ROWS, else TF_GLM_FILL_ROWS; "
++                      f"background prompts {self.multi.fill_rows}; TF_GLM_FILL_SHARE "
++                      f"{self.multi.share:g}){'; waiting prompts share prompt chunks (TF_GLM_MULTI_PREFILL)' if self.multi.group else ''}"
++                      f"{f', those with at most {self.multi.group_rows} rows to go (TF_GLM_PF_GROUP_ROWS)' if self.multi.group_rows else ''}; "
+                       f"{self.multi.tune.describe()}"
+                       f"{f'; prompt layer slices target {self.multi.fill_budget:g} ms' if self.multi.fill_budget else ''}", flush=True)
+                 if self.multi.row_ms is not None:
 diff --git a/tensorfold/families/glm5_next/cuda/exl3.cpp b/tensorfold/families/glm5_next/cuda/exl3.cpp
 index 19b09ff..b098a43 100644
 --- a/tensorfold/families/glm5_next/cuda/exl3.cpp
@@ -1684,7 +1944,7 @@ index 89c2818..0b44105 100644
      finally:
          for half, _, _, _ in halves:
 diff --git a/tensorfold/families/glm5_next/cuda/multi.py b/tensorfold/families/glm5_next/cuda/multi.py
-index ced0e68..e9131e9 100644
+index ced0e68..da75db0 100644
 --- a/tensorfold/families/glm5_next/cuda/multi.py
 +++ b/tensorfold/families/glm5_next/cuda/multi.py
 @@ -62,6 +62,22 @@ OPS = {ADMIT: "ADMIT", EVICT: "EVICT", MOVE: "MOVE", GROW: "GROW", FILL: "FILL",
@@ -1710,7 +1970,73 @@ index ced0e68..e9131e9 100644
  def watchdog_seconds(value: str | None = None) -> float:
      """TF_GLM_MULTI_WATCHDOG_S: seconds a rank-0 iteration (or a rank-1 message it is owed) may take before every
      thread's Python stack is dumped to the log (faulthandler; 0: off; default 300)."""
-@@ -548,7 +564,11 @@ class MultiDecoder:
+@@ -157,6 +173,44 @@ def fill_rows(prefill_rows: int, grid: int = 0, value: str | None = None) -> int
+     return rows
+ 
+ 
++def group_rows(unit: int, value: str | None = None) -> int:
++    """TF_GLM_PF_GROUP_ROWS (with TF_GLM_MULTI_PREFILL=1; rank 0 alone decides): a waiting prompt shares a chunk with
++    others only while it has at most this many rows to its next stop; a longer one fills alone, in chunks of its own.
++    A chunk of several prompts runs without the two-halves split and the own-row DSA front (``microbatch``,
++    ``own_front``: one stream's chunks only), so it pays for short prompts, whose forwards are mostly fixed cost, and
++    costs long ones a quarter of their speed (measured on four Sparks, two and four prompts at once: 512 and 1,024
++    tokens each faster together, 2,048 level, 4,096 and 8,192 19-28% slower together than one after the other).
++    A multiple of the fill unit; 0 (the default): every waiting prompt shares, as before."""
++
++    value = (os.environ.get("TF_GLM_PF_GROUP_ROWS", "") if value is None else value).strip() or "0"
++    rows = int(value) if value.isdecimal() else -1
++    if rows < 0 or rows % unit:
++        raise ValueError(f"TF_GLM_PF_GROUP_ROWS: 0 or a multiple of {unit} rows, not {value!r}")
++    return rows
++
++
++# pf switches busy_rows / fill_budget_ms (prefill work; rank 0 alone decides a chunk's rows and a slice's layers, the
++# other ranks fill to the stop and run the layers their messages name): values to compare without a restart. Unset
++# (-1 / 0): the start's TF_GLM_PF_BUSY_ROWS and TF_GLM_FILL_BUDGET_MS.
++RT_BUSY_ROWS = -1
++RT_FILL_BUDGET_MS = 0.0
++
++
++def busy_rows(prefill_rows: int, unit: int, value: str | None = None) -> int:
++    """TF_GLM_PF_BUSY_ROWS: rows of a foreground prompt's chunk while other streams decode, with layer-sliced fills
++    (TF_GLM_FILL_BUDGET_MS above 0, which bound how long the replies wait whatever the chunk's rows). 0 (the default):
++    TF_GLM_FILL_ROWS, the size from before the slices (1,024 rows: a forward that short is mostly fixed cost, ~2,200
++    tok/s where a full chunk runs 4,100). A multiple of the fill unit up to the prompt chunk. Background prompts and
++    unsliced fills keep TF_GLM_FILL_ROWS."""
++
++    value = (os.environ.get("TF_GLM_PF_BUSY_ROWS", "") if value is None else value).strip() or "0"
++    rows = int(value) if value.isdecimal() else -1
++    if rows < 0 or rows % unit or rows > prefill_rows:
++        raise ValueError(f"TF_GLM_PF_BUSY_ROWS: 0 or a multiple of {unit} rows up to the {prefill_rows}-row prompt "
++                         f"chunk, not {value!r}")
++    return rows
++
++
+ def fill_unit(grid: int) -> int:
+     """Rows a prompt chunk cut short of a stream's next stop comes in multiples of (a multi-prompt chunk's share of
+     the row budget): 64 and the prompt grid (as TF_GLM_FILL_ROWS), so every cut stays on the grid."""
+@@ -469,6 +523,10 @@ class MultiDecoder:
+ 
+     window = MAX_WINDOW                 # rows of a round's windows together (TF_GLM_MULTI_WINDOW; set by __init__)
+     kept_bytes_cap = 0                  # TF_GLM_KEPT_BYTES_GIB in bytes (0: off; set by __init__)
++    heat = None                         # rank 0's heat band (TF_GLM_HEAT_HIGH / _LOW; set by __init__)
++    group_rows = 0                      # TF_GLM_PF_GROUP_ROWS (0: every waiting prompt shares; set by __init__)
++    busy_rows = 0                       # TF_GLM_PF_BUSY_ROWS (0: TF_GLM_FILL_ROWS; set by __init__)
++    passed = 0                          # chunks in a row that went to a prompt younger than the oldest waiting one
+ 
+     def __init__(self, engine, streams: int, *, verify=None, drafts=None, draft_graphs: bool | None = None,
+                  tune: MultiSettings | None = None, row_ms: Sequence[float] | None = None,
+@@ -512,6 +570,9 @@ class MultiDecoder:
+                 raise ValueError("TF_GLM_MULTI_PREFILL=1 needs the latent cache (TF_GLM_LATENT=1)")
+         self.unit = fill_unit(self.grid)
+         self.grouped = {"chunks": 0, "pieces": 0, "rows": 0}           # rank 0's multi-prompt chunks, for /health
++        self.group_rows = group_rows(self.unit) if self.group else 0    # TF_GLM_PF_GROUP_ROWS (rank 0 decides)
++        self.busy_rows = busy_rows(e.prefill_rows, self.unit)           # TF_GLM_PF_BUSY_ROWS (rank 0 decides)
++        self.passed = 0
+         self.drafts = drafts
+         if self.drafts is None and engine.drafter is not None:
+             from .dflash2_multi import MultiDrafter
+@@ -548,7 +609,11 @@ class MultiDecoder:
          if self.tune.profile and isinstance(self.verify, BatchedVerify) and self.verify.graphs and self.lone_rows:
              self._compare_paths()
          self.msg = None                                  # TF_GLM_MULTI_ASYNC: rank 0's pinned message staging
@@ -1722,7 +2048,7 @@ index ced0e68..e9131e9 100644
          watchdog_exits()                                  # TF_GLM_MULTI_WATCHDOG_EXIT read now: a typo fails at start
          self.iteration_since = None                       # when rank 0's current iteration began (/health)
          self.sent = self.received = 0                     # messages sealed on rank 0, unsealed on rank 1
-@@ -625,11 +645,76 @@ class MultiDecoder:
+@@ -625,11 +690,76 @@ class MultiDecoder:
              self.idle = False
          msg, self.outbox = seal(self.outbox, self.sent), []
          self.sent = (self.sent + 1) % SEAL_MOD
@@ -1800,7 +2126,17 @@ index ced0e68..e9131e9 100644
      def _send(self, values: list[int]) -> None:
          """Rank 0, TF_GLM_MULTI_ASYNC: ``GlmEngine._share``'s two all-gathers (the length, then the values) without
          reading anything back: the values go through a pinned staging buffer (reused once its last copy has left),
-@@ -830,6 +915,10 @@ class MultiDecoder:
+@@ -694,7 +824,8 @@ class MultiDecoder:
+             e.reset()
+             for _ in prefill_chunk_steps(e, timing_tokens(self.w.cfg.vocab, 64), 0, 64, head=False):
+                 pass
+-            for rows in sorted({min(r, self.fill_rows) for r in (64, 256, 512, 1024)} | {self.fill_rows}):
++            for rows in sorted({min(r, self.fill_rows) for r in (64, 256, 512, 1024)} | {self.fill_rows}
++                               | ({self.busy_rows} if self.busy_rows else set())):
+                 e.reset()
+                 for _ in prefill_chunk_steps(e, timing_tokens(self.w.cfg.vocab, rows), 0, rows, head=False):
+                     pass                            # shape-specific warmup before its measured pass
+@@ -830,6 +961,10 @@ class MultiDecoder:
          if slot is None:
              raise NoRoom(f"every one of the {self.count} stream slots is taken")
          hit = self._resume(key) if draft and key is not None else None
@@ -1811,7 +2147,7 @@ index ced0e68..e9131e9 100644
          encoded_from = len(hit.ids) if hit is not None else 0
          if s.vision is not None:              # encoded before anything is sent: a failure stops here
              feed = self._encode(s.vision, encoded_from)
-@@ -1043,7 +1132,7 @@ class MultiDecoder:
+@@ -1043,7 +1178,7 @@ class MultiDecoder:
      def _touch(self, c) -> None:
          self.kept = [k for k in self.kept if k is not c] + [c]
  
@@ -1820,7 +2156,7 @@ index ced0e68..e9131e9 100644
          """Both ranks: the lane's state at prompt position n (== its pos) becomes a kept prompt in its extent;
          ``head``: at the prompt's end, the logits row its first token is sampled from (kept for a replay);
          ``own``: the prompt's own end state -- its conversation's turn boundary, capped by TF_GLM_KEEP_PER_CHAT --
-@@ -1056,6 +1145,13 @@ class MultiDecoder:
+@@ -1056,6 +1191,13 @@ class MultiDecoder:
              snap = take_snapshot(self.e, lane.s.prompt[:n], None, mtp=False, drafter=None)
          finally:
              self.e.use(prev)
@@ -1834,22 +2170,27 @@ index ced0e68..e9131e9 100644
          snap.drafter_end = -1
          if lane.dflash:
              snap.drafter_end = n
-@@ -1704,6 +1800,14 @@ class MultiDecoder:
+@@ -1704,6 +1846,19 @@ class MultiDecoder:
          lane = self._fill_turn()
          if self.partial is not None and lane is not None:
              return self._part_iteration()
-+        # heat bands: a prompt chunk that is due waits while this Spark is hot, unless a reply is being written (decode
-+        # is never held) or the chunk is a kept head's replay (no rows). Nothing was sent: the other ranks wait for the
-+        # next message as between any two chunks, and the next call asks again (cancels and new requests still land).
-+        if (lane is not None and self.heat is not None and lane.head is None
-+                and not any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values())
-+                and self.heat.hold()):
-+            time.sleep(0.25)
-+            return []
++        # heat bands: a prompt chunk that is due waits while this Spark is hot (decode is never held: while a reply is
++        # being written this iteration is a decode round instead), unless the chunk is a kept head's replay (no rows).
++        # Nothing was sent: the other ranks wait for the next message as between any two chunks, and the next call asks
++        # again (cancels and new requests still land).
++        if lane is not None and self.heat is not None and lane.head is None and self.heat.hold():
++            if not any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values()):
++                time.sleep(0.25)
++                return []
++            # a reply is being written: its rounds go on, and the prompt's next chunk waits for the band here too
++            # (with TF_GLM_PF_BUSY_ROWS a prompt filled beside a reply is close to a full prefill's load)
++            lane = None
++        if lane is not None and self.group_rows:
++            lane = self._short_first(lane)
          group = self._group(lane) if lane is not None and self.group else None
          busy = any(l.decoding and not l.s.done and not l.paused for l in self.lanes.values())
          if lane is not None and busy and self.fill_budget and lane.head is None:
-@@ -1727,7 +1831,7 @@ class MultiDecoder:
+@@ -1727,7 +1882,7 @@ class MultiDecoder:
              return [l.s for l, _ in group if l.s.done]
          if lane is not None:
              t = time.perf_counter()
@@ -1858,7 +2199,17 @@ index ced0e68..e9131e9 100644
              self._emit(FILL, [lane.sid, stop])
              self._flush()
              first = self._fill(lane, stop)
-@@ -1879,11 +1983,42 @@ class MultiDecoder:
+@@ -1771,7 +1926,8 @@ class MultiDecoder:
+         pending = self.partial
+         lo = pending.layer
+         busy = any(l.decoding and not l.paused and not l.s.done for l in self.lanes.values())
+-        hi = self.fill_costs.stop(pending.rows, lo, self.fill_budget) if busy else len(self.w.layers)
++        budget = RT_FILL_BUDGET_MS if RT_FILL_BUDGET_MS > 0 else self.fill_budget       # pf switch fill_budget_ms
++        hi = self.fill_costs.stop(pending.rows, lo, budget) if busy else len(self.w.layers)
+         if pending.many:
+             payload = [len(pending.group), lo, hi, *[v for lane, stop in pending.group for v in (lane.sid, stop)]]
+             self._emit(MFILLPART, payload)
+@@ -1879,13 +2035,83 @@ class MultiDecoder:
          st.cur = list(lane.st.cur)
          lane.st, lane.slot = st, slot
  
@@ -1889,7 +2240,8 @@ index ced0e68..e9131e9 100644
          pos, n = lane.st.pos, len(lane.s.prompt)
          stop = next((p for p in lane.stops if p > pos), n)
          busy = any(l.decoding and not l.s.done for l in self.lanes.values())
-         rows = self.fill_rows if busy or lane.s.background else self.e.prefill_rows
+-        rows = self.fill_rows if busy or lane.s.background else self.e.prefill_rows
++        rows = self.fill_rows if lane.s.background else self._busy_rows() if busy else self.e.prefill_rows
 +        if merge and not busy and not lane.s.background and self._merge_tail(lane):
 +            return n                          # the last rows with the chunk before them (``_fill`` keeps the point)
 +        from . import forward as _fwd
@@ -1901,8 +2253,66 @@ index ced0e68..e9131e9 100644
 +            return min(stop, pos + min(size, rows))
          return min(stop, pos + rows)
  
++    def _busy_rows(self) -> int:
++        """Rank 0: rows of a foreground prompt chunk while other streams decode: TF_GLM_PF_BUSY_ROWS (or the pf switch
++        busy_rows) when fills are layer-sliced, else TF_GLM_FILL_ROWS."""
++
++        rows = RT_BUSY_ROWS if RT_BUSY_ROWS >= 0 else self.busy_rows
++        if rows <= 0 or not self.fill_budget:
++            return self.fill_rows
++        return max(self.unit, min(self.e.prefill_rows, rows // self.unit * self.unit))
++
++    def _to_stop(self, lane: Lane) -> int:
++        """Rows from the lane's position to its next stop (a kept point or its prompt's end)."""
++
++        pos = lane.st.pos
++        return next((p for p in lane.stops if p > pos), len(lane.s.prompt)) - pos
++
++    def _short_first(self, lane: Lane) -> Lane:
++        """Rank 0, TF_GLM_PF_GROUP_ROWS: the lane this iteration's prompt chunk starts from, ``lane`` being the
++        oldest. Long prompts fill alone now, a chunk at a time, so the order matters. The waiting foreground prompt
++        with the fewest rows left goes before the oldest when it has at most half the oldest's rows left (a short
++        prompt's first token does not wait behind a long prompt's chunks; prompts of like size keep their order, the
++        first whole before the second), but not more than twice in a row, after which the oldest gets a chunk (a run
++        of shorter prompts cannot hold a long one back; twice, because short prompts that share a chunk need a second
++        one for their tails). The other ranks fill whichever stream the message names."""
++
++        def plain(l: Lane) -> bool:
++            return not l.decoding and l.feed is None and l.head is None and not l.s.background
++
++        def left(l: Lane) -> int:
++            return len(l.s.prompt) - l.st.pos
++
++        if not plain(lane):
++            return lane
++        pick = min((l for l in self.lanes.values() if plain(l)), key=lambda l: (left(l), l.order))
++        if pick is lane or 2 * left(pick) > left(lane) or self.passed >= 2:
++            self.passed = 0
++            return lane
++        self.passed += 1
++        return pick
++
      def _group(self, first: Lane) -> list[tuple[Lane, int]] | None:
-@@ -1937,15 +2072,35 @@ class MultiDecoder:
+         """Rank 0, TF_GLM_MULTI_PREFILL=1: the (lane, stop) pieces of this iteration's prompt chunk when it can hold
+         more than one stream's rows, else None (``first`` fills alone, as without the setting). The chunk's row budget
+@@ -1900,9 +2126,14 @@ class MultiDecoder:
+ 
+         if not plain(first):
+             return None
++        # TF_GLM_PF_GROUP_ROWS: only prompts with at most that many rows to their next stop share a chunk; a longer
++        # ``first`` fills alone (``_fill``: the two-halves chunk, the own-row front, the merged tail)
++        short = self.group_rows
++        if short and self._to_stop(first) > short:
++            return None
+         busy = any(l.decoding and not l.s.done for l in self.lanes.values())
+-        left = self.fill_rows if busy else self.e.prefill_rows
+-        lanes = sorted((l for l in self.lanes.values() if plain(l)),
++        left = self._busy_rows() if busy else self.e.prefill_rows
++        lanes = sorted((l for l in self.lanes.values() if plain(l) and (not short or self._to_stop(l) <= short)),
+                        key=lambda l: (bool(l.s.background), len(l.s.prompt) - l.st.pos, l.order))
+         out: list[tuple[Lane, int]] = []
+         for l in lanes:
+@@ -1937,15 +2168,35 @@ class MultiDecoder:
          replay = lane.head is not None           # resumed at the prompt's end: no rows, the kept head's row
          if not (start < stop <= n or replay and start == stop == n) or stop - start > e.prefill_rows:
              raise RuntimeError(f"stream {lane.sid}: a prompt chunk {start} .. {stop} of {n}")
@@ -1939,7 +2349,7 @@ index ced0e68..e9131e9 100644
                  else:
                      complete, out = sliced_fill.advance(self.partial, *layers, len(self.w.layers),
                          lambda: prefill_chunk_steps(e, prompt, start, stop - start,
-@@ -1965,7 +2120,15 @@ class MultiDecoder:
+@@ -1965,7 +2216,15 @@ class MultiDecoder:
              first = sample_streams(self.w, [(logits, [n], s.sampling)])[0][0]
              if lane.constraint is not None:
                  lane.constraint.advance([first])
@@ -1955,7 +2365,7 @@ index ced0e68..e9131e9 100644
              e.use(prev)
              s.prefill_s += time.perf_counter() - t
          self._started(lane, first)
-@@ -2056,6 +2219,15 @@ class MultiDecoder:
+@@ -2056,6 +2315,15 @@ class MultiDecoder:
          from .decode import copy_room
          from .dflash2_multi import DraftRequest
  
@@ -1971,7 +2381,7 @@ index ced0e68..e9131e9 100644
          if depths is not None and [l.depth for l in lanes] != depths:
              raise RuntimeError(f"rank {self.rank}'s draft depths {[l.depth for l in lanes]} are not rank 0's {depths}")
          prof = self.profile
-@@ -2273,7 +2445,8 @@ class MultiDecoder:
+@@ -2273,7 +2541,8 @@ class MultiDecoder:
                  self.g._await_bell()
                  self.idle = False
              _watch(self.watchdog, f"rank {self.rank} message")   # busy: rank 0's next message is due within a round
@@ -1981,7 +2391,7 @@ index ced0e68..e9131e9 100644
              self.received = (self.received + 1) % SEAL_MOD
              _unwatch(self.watchdog)
              if once:
-@@ -2320,6 +2493,7 @@ class MultiDecoder:
+@@ -2320,6 +2589,7 @@ class MultiDecoder:
                  self._resize(self.pool.get(p[0]), p[1])
              elif op == FILL:
                  lane = self.lanes[p[0]]
@@ -1989,7 +2399,7 @@ index ced0e68..e9131e9 100644
                  if p[1] != self._stop_bound(lane, p[1]):
                      raise RuntimeError(f"rank 1: stream {p[0]}'s prompt chunk to {p[1]} passes a kept point")
                  first = self._fill(lane, p[1])
-@@ -2329,6 +2503,7 @@ class MultiDecoder:
+@@ -2329,6 +2599,7 @@ class MultiDecoder:
                  group = []
                  for sid, stop in zip(p[1:1 + 2 * p[0]:2], p[2:2 + 2 * p[0]:2]):
                      lane = self.lanes[sid]
@@ -1997,7 +2407,7 @@ index ced0e68..e9131e9 100644
                      if stop != self._stop_bound(lane, stop):
                          raise RuntimeError(f"rank 1: stream {sid}'s prompt chunk to {stop} passes a kept point")
                      group.append((lane, stop))
-@@ -2363,6 +2538,8 @@ class MultiDecoder:
+@@ -2363,6 +2634,8 @@ class MultiDecoder:
          """The stop rank 0 sent, if it passes no kept point (else where it should have stopped)."""
  
          nxt = next((q for q in lane.stops if q > lane.st.pos), len(lane.s.prompt))
@@ -2368,10 +2778,10 @@ index 0000000..8c2b85c
 +    return y
 diff --git a/tensorfold/families/glm5_next/cuda/pf_switches.py b/tensorfold/families/glm5_next/cuda/pf_switches.py
 new file mode 100644
-index 0000000..d64c20c
+index 0000000..7dfb54b
 --- /dev/null
 +++ b/tensorfold/families/glm5_next/cuda/pf_switches.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,101 @@
 +"""Prefill work (2026-11-08): the same-bits scheduling switches, re-read from /cache/pf-switches.json (if it exists) at
 +the start of every prompt, so they can be compared without a restart. Every switch here leaves each row's arithmetic and
 +the order of the collectives as they are, so ranks that read the file a prompt apart still agree. Keys (absent: the
@@ -2463,10 +2873,16 @@ index 0000000..d64c20c
 +    if "pf8_tile_blocks" in sw:
 +        forward.PF8_TILE_BLOCKS = int(sw["pf8_tile_blocks"])
 +    NO_REUSE = bool(int(sw.get("no_reuse", 0)))
++    from . import multi as _multi     # rank 0 alone decides a chunk's rows and a slice's layers: no agreement needed
++
++    _multi.RT_BUSY_ROWS = int(sw["busy_rows"]) if "busy_rows" in sw and int(sw["busy_rows"]) >= 0 else -1
++    _multi.RT_FILL_BUDGET_MS = float(sw.get("fill_budget_ms", 0) or 0)
 +    print(f"[tensorfold] pf switches: shared_whole {forward.PF_SHARED_WHOLE}, fill_whole {int(hcsplit.PF_FILL_WHOLE)}, "
 +          f"gemm {int(pf_gemm.ENABLED)} (min rows {pf_gemm.MIN_ROWS}), kda_overlap {int(microbatch.PF_KDA_OVERLAP)}, "
 +          f"tap_tail {int(dflash2_multi.PF_TAP_TAIL)}, lean {int(forward.PF_LEAN)}, part16 {int(hcsplit.PF_PART16)}, "
-+          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), no_reuse {int(NO_REUSE)}", flush=True)
++          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), no_reuse {int(NO_REUSE)}"
++          f"{f', busy_rows {_multi.RT_BUSY_ROWS}' if _multi.RT_BUSY_ROWS >= 0 else ''}"
++          f"{f', fill_budget_ms {_multi.RT_FILL_BUDGET_MS:g}' if _multi.RT_FILL_BUDGET_MS > 0 else ''}", flush=True)
 diff --git a/tensorfold/families/glm5_next/cuda/pf_xchg.cpp b/tensorfold/families/glm5_next/cuda/pf_xchg.cpp
 new file mode 100644
 index 0000000..6dc0e83
@@ -4137,10 +4553,10 @@ index 450e279..dc7b462 100644
          yield
          return
 diff --git a/tensorfold/server/tools.py b/tensorfold/server/tools.py
-index bf27caf..94916f4 100644
+index bf27caf..24d85a7 100644
 --- a/tensorfold/server/tools.py
 +++ b/tensorfold/server/tools.py
-@@ -3,12 +3,59 @@
+@@ -3,11 +3,108 @@
  from __future__ import annotations
  
  import json
@@ -4149,8 +4565,9 @@ index bf27caf..94916f4 100644
  import uuid
  from typing import Any
  
- from tensorfold.tool_parameters import decode_parameter, parameter_schemas
- 
+-from tensorfold.tool_parameters import decode_parameter, parameter_schemas
++from tensorfold.tool_parameters import decode_glm_value, decode_parameter, parameter_schemas
++
 +# Tool-call rules (TF_GLM_TOOL_RULES=1): four habits GLM-5.3-Flash lacks on its own, appended to the system message of
 +# every request that offers tools. TF_GLM_TOOL_RULES_TEXT replaces the text. Unset or 0: the request is rendered as sent.
 +TOOL_RULES = """Tool calls:
@@ -4197,10 +4614,59 @@ index bf27caf..94916f4 100644
 +    return [{**first, "content": merged}, *messages[1:]]
 +
 +
++# The tool-call guard (TF_GLM_TOOL_CALL_GUARD=1, or Mia's name TF_TOOL_CALL_GUARD=1; off unset): tool-call markup never reaches the client as text when the
++# request could not have taken the call. The behaviour and the switch's name are those of Mia's AI Lab's GLM recipes
++# (engine patches 0111 and 0116 of GLM-5.3-Flash-DGX-Sparks-1104), written here for this engine's Python server.
++GUARD_NOTE = ("Tools are not available for this reply. Do not write a tool call: answer in plain text from what is "
++              "already in the conversation.")
++
++
++def _switch(name: str) -> bool:
++    """A switch read under this recipe's name (TF_GLM_...) or the name Mia's recipes use (TF_...): either turns it on."""
++
++    return any(os.environ.get(n, "").strip().lower() not in ("", "0", "false", "off", "no")
++               for n in ("TF_GLM_" + name, "TF_" + name))
++
++
++def tool_call_guard() -> bool:
++    return _switch("TOOL_CALL_GUARD")
++
++
++def tool_call_debug() -> bool:
++    return _switch("TOOL_CALL_DEBUG")
++
++
++def history_called_tools(messages: Any) -> bool:
++    """Whether the conversation holds a tool call or a tool result (an agent's turn sent without its tools)."""
++
++    if not isinstance(messages, list):
++        return False
++    return any(isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls")) for m in messages)
++
++
++def with_guard_note(messages: Any, tools: Any) -> Any:
++    """The guard's closing system note on a request that offers no tools although its history called them; any other
++    request (and every request with the guard off) is returned as sent."""
++
++    if tools or not tool_call_guard() or not history_called_tools(messages):
++        return messages
++    return [*messages, {"role": "system", "content": GUARD_NOTE}]
++
++
++def log_rejected_calls(rejects: list[dict[str, Any]], *, offered: int, thinking: bool) -> None:
++    """One line for each call the server did not turn into ``tool_calls``: the reason (``unknown_tool_name``,
++    ``malformed``, ``unclosed``), the name, and what became of it; TF_GLM_TOOL_CALL_DEBUG=1 adds the envelope's text."""
++
++    for r in rejects:
++        print(f"[tensorfold] tool call rejected: {r['reason']} [{r.get('name') or ''!r}] ({offered} tools offered) "
++              f"thinking={thinking}; {r.get('fate') or 'kept as text'}", flush=True)
++        if tool_call_debug():
++            print("[tensorfold]   envelope: " + json.dumps(str(r.get("text") or "")[:1024], ensure_ascii=False), flush=True)
++
+ 
  def tool_spec_name(tool: dict[str, Any]) -> str:
      function = tool.get("function") if isinstance(tool, dict) else None
-     if isinstance(function, dict):
-@@ -164,9 +211,15 @@ def _parse_glm_payload(block: str, schemas: dict[str, dict[str, Any]] | None, *,
+@@ -164,9 +261,14 @@ def _parse_glm_payload(block: str, schemas: dict[str, dict[str, Any]] | None, *,
      rest = found + rest
      if complete and _GLM_ARG_RE.sub("", rest).strip():
          return None
@@ -4211,9 +4677,68 @@ index bf27caf..94916f4 100644
 +    if any("<arg_key>" in value or "<arg_value>" in value for _, value in pairs) or "<arg_value>" in _GLM_ARG_RE.sub("", rest):
 +        return None
      schema = (schemas or {}).get(name.lower(), {})
-     return name, {key.strip(): decode_parameter(value, schema.get(key.strip(), {}), python=False)
+-    return name, {key.strip(): decode_parameter(value, schema.get(key.strip(), {}), python=False)
 -                  for key, value in _GLM_ARG_RE.findall(rest)}
-+                  for key, value in pairs}
++    return name, {key.strip(): decode_glm_value(value, schema, key.strip()) for key, value in pairs}
  
  
  def _parse_gemma_call(block: str) -> tuple[str, dict[str, Any]] | None:
+diff --git a/tensorfold/tool_parameters.py b/tensorfold/tool_parameters.py
+index 6e07f31..1dedec3 100644
+--- a/tensorfold/tool_parameters.py
++++ b/tensorfold/tool_parameters.py
+@@ -111,6 +111,38 @@ def nullable_text(schema: dict[str, Any]) -> bool:
+     return "string" in kinds and "null" in kinds
+ 
+ 
++def untyped_parameter(properties: dict[str, Any], key: str) -> bool:
++    """Whether the tool declares ``key`` without naming a type (``{}``, a description alone, a ``$ref`` that resolves
++    nowhere). A key the tool does not declare, or a tool without a parameter schema, is not one: its text stays text."""
++
++    schema = properties.get(key)
++    return isinstance(schema, dict) and not schema_types(schema)
++
++
++def decode_untyped(value: str) -> Any:
++    """An untyped parameter's text: the JSON object or array the model wrote, else the text as written (scalars, plain
++    words and quoted strings stay text). The rule of Mia's AI Lab's GLM recipes (engine patch 0105 of
++    GLM-5.3-Flash-DGX-Sparks-1104, from issue #180 of the 2x DGX Sparks recipe), written here for this engine."""
++
++    text = value.strip()
++    if text[:1] not in "[{":
++        return value
++    try:
++        parsed = json.loads(text)
++        json.dumps(parsed, allow_nan=False)
++    except (ValueError, TypeError, RecursionError):
++        return value
++    return parsed if isinstance(parsed, (dict, list)) else value
++
++
++def decode_glm_value(value: str, properties: dict[str, Any], key: str) -> Any:
++    """A GLM argument's text read by the offered tool's schema (the end parser and the call streamer share it)."""
++
++    if untyped_parameter(properties, key):
++        return decode_untyped(value)
++    return decode_parameter(value, properties.get(key, {}), python=False)
++
++
+ def decode_parameter(value: str, schema: dict[str, Any], *, python: bool = True) -> Any:
+     """A parameter's text read by its schema: a string schema keeps the text (a nullable one reads ``null`` as None,
+     which the template renders back as ``null``); a typed one reads JSON of an admitted type, or the value closed
+diff --git a/tensorfold/vision/glm.py b/tensorfold/vision/glm.py
+index 7369e66..ba32b6d 100644
+--- a/tensorfold/vision/glm.py
++++ b/tensorfold/vision/glm.py
+@@ -347,7 +347,10 @@ class GlmVisionTower:
+             with safe_open(str(model_dir / file), framework="pt", device="cpu") as f:
+                 for n in names:
+                     if index[n] == file:
+-                        t[n[len("model.visual."):]] = f.get_tensor(n).to(device=device, dtype=torch.bfloat16)
++                        # a copy first: the tower's tensors sit at file offsets that are not 64-byte aligned, and
++                        # on a DGX Spark a move to the GPU straight from such a mapped file runs at ~5 MiB/s
++                        # (2.5 of a start's 5 minutes); from the copy the same bytes take milliseconds
++                        t[n[len("model.visual."):]] = f.get_tensor(n).clone().to(device=device, dtype=torch.bfloat16)
+         self.weight_bytes = sum(x.numel() * x.element_size() for x in t.values())
+         self.t = t
+         self.device = device

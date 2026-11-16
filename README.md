@@ -15,7 +15,7 @@ patches). A git detail, so nobody is misled by a name: she keeps that setup on a
 that branch also carries her newer Zig engine, and there is no separate Python branch. The fork starts at her
 commit `697d8e9` there, and runs and changes the Python engine only; the Zig engine is never started. On top comes one
 more image layer: her checkpoint, her engine and patches and her scripts are used as they are (two small edits to her
-scripts are listed in `NOTICE`), and the layer changes 31 TensorFold files so that a long prompt is read **about
+scripts are listed in `NOTICE`), and the layer changes 35 TensorFold files so that a long prompt is read **about
 70-85% faster** than her build reads it on the same four Sparks. It is for people who already run, or want to run,
 Mia's four-Spark ring and send it long prompts: agents, documents, code bases.
 
@@ -29,10 +29,17 @@ windows of 32 rows (a reply that repeats a file decodes about 28% faster), malfo
 heat bands that pause a long prompt while the head Spark runs hot. No reply changes
 ([v2.4](#v24-what-tensorfold-126-has-for-glm-on-this-engine)).
 
-v2.5 (2026-11-11, the current image) adds one optional switch, off by default: tool-call rules for harnesses that
+v2.5 (2026-11-11) adds one optional switch, off by default: tool-call rules for harnesses that
 bring none of their own. With the defaults every reply is v2.4's. The same day the fast build was compared with
 Mia's stock build on four of sparkDash's quality categories: level on all four
 ([v2.5](#v25-optional-tool-call-rules-and-a-quality-comparison-with-stock)).
+
+v2.7 and v2.8 (2026-11-16, the current image) are about a server in use, and change no reply. It starts in under two
+minutes instead of five. Several cold prompts that arrive together are read at 3,890 tok/s in all instead of 3,080.
+A prompt that arrives while a reply is being written is read a quarter faster, and that reply keeps almost twice its
+speed. The tool-call parser takes three cases it missed
+([v2.7](#v27-a-start-in-half-the-time-and-prompts-that-arrive-while-the-server-is-busy),
+[v2.8](#v28-a-start-under-two-minutes-and-where-the-time-goes)).
 
 Everything underneath is documented by Mia in [`README-Mia.md`](README-Mia.md): the ring's cabling and addresses, the
 KV pool, vision, the API, every setting. Whose work each part is: [Credits](#credits) and
@@ -253,8 +260,17 @@ v2.1's. Whether ordinary text lost about 1% was not separated from start-to-star
 | 4 | 2,228 | 3,015 | 3,080 | 121.1 | 129.9 | 135.9 |
 | 8 | 2,212 | 2,995 | 3,090 | 161.4 | 165.8 | 166.0 |
 
-Several prompts at once run as one multi-prompt chunk, which v2's and v2.2's switches (they act on a lone prompt's
-halves) do not speed up: their gain is for one prompt at a time.
+Up to v2.5 several prompts at once ran as one multi-prompt chunk, which v2's and v2.2's switches (they act on a lone
+prompt's halves) do not speed up. Since v2.7 only short prompts share a chunk and long ones fill one after the other
+on the lone prompt's path ([v2.7](#v27-a-start-in-half-the-time-and-prompts-that-arrive-while-the-server-is-busy)).
+The same bench on 2026-11-16, v2.5 and v2.8 the same day:
+
+| c | prefill, v2.5 | prefill, v2.8 | decode, v2.5 | decode, v2.8 |
+|---:|---:|---:|---:|---:|
+| 1 | 3,866 | 3,859 | 67.4 | 66.5 |
+| 2 | 3,061 | 3,895 | 100.7 | 100.0 |
+| 4 | 3,085 | 3,889 | 138.5 | 137.0 |
+| 8 | 3,097 | 3,894 | 176.4 | 176.1 |
 
 ## Optional: speech-to-text for a voice chat
 
@@ -448,13 +464,85 @@ have; `TF_GLM_EXL3_DEC_ORDER=1` (patch 0090) measured no gain here; decode at a 
 tok/s against 74.3-74.7 at the start of a conversation, so upstream's wider selection at long positions (#1424) was
 not ported.
 
+### v2.7: a start in half the time, and prompts that arrive while the server is busy
+
+Nothing here changes a reply (`check.sh`: ALL IDENTICAL, CONCURRENT == SOLO, and the new BESIDE A WRITER == SOLO).
+Measured on 2026-11-16 against v2.5 after a power-on the same morning:
+
+| | v2.5 | v2.7 |
+|---|---:|---:|
+| Start (the first one after an update also builds the CUDA extensions: 240 s) | 309 s | 161 s |
+| Cold prompts at once, 2 / 4 / 8 of 8k, tok/s in all (`conc_bench`) | 3,061 / 3,085 / 3,097 | 3,896 / 3,895 / 3,896 |
+| Four prompts of 8k at once: first token of the first | 7.9 s | 2.2 s |
+| A 32k prompt arriving while a reply is being written | 2,238 tok/s | 2,832 tok/s |
+| That reply meanwhile | 11 tok/s | 19 tok/s |
+| One prompt alone, 8k / 16k / 32k | 3,903 / 4,009 / 4,113 | 3,884 / 3,993 / 4,108 |
+
+- **The start.** Rank 0 moved the vision tower to the GPU straight from the mapped checkpoint file. Its tensors sit
+  at file offsets that are not 64-byte aligned, and on a DGX Spark such a move runs at about 5 MiB/s (96 MiB in
+  14.4 s; the same bytes from a copy: 0.02 s). 151 s of every start, with the other three ranks waiting. One
+  `.clone()` in TensorFold's `vision/glm.py`.
+- **Cold prompts that arrive together** (`TF_GLM_PF_GROUP_ROWS=1536`). A chunk shared by several prompts runs
+  without Mia's two-halves split and own-row DSA front, which serve one prompt's chunks. Sharing pays for short
+  prompts, whose forwards are mostly fixed cost, and cost long ones a quarter of their speed: 512 and 1,024 tokens a
+  prompt are faster together, 2,048 level, 4,096 and 8,192 were 19-28% slower together than one after the other.
+  Now only prompts with at most 1,536 rows to their next stop share a chunk. A longer one fills alone, and the prompt
+  with the fewest rows left goes before the oldest when it has at most half its rows left, twice in a row at most:
+  with a 16k prompt and three 512-token ones behind it, the short ones answer at 2.8 s.
+- **A prompt that arrives while a reply is being written** (`TF_GLM_PF_BUSY_ROWS=12288`, and `FILL_BUDGET_MS=100`,
+  Mia's setting, was 200). Such a prompt filled in 1,024-row chunks, a size from before her layer-sliced fills: about
+  2,200 tok/s where a full chunk runs 4,100. It now fills in full chunks, a few layers (about 100 ms) at a time
+  between the reply's rounds. Both sides gain: an 8k prompt 2,033 -> 2,752 tok/s with the reply at 24 tok/s instead
+  of 17; a 2k prompt level, the reply 29 -> 35. `vince/results/busy-sweep-v2.7.txt` has the other points of that
+  trade: slices of 60 ms give the reply 24 tok/s and a 32k prompt 2,620; 200 ms give 13 and 3,276.
+- **The tool-call parser**, after the rules of Mia's AI Lab's
+  [GLM-5.3-Flash-DGX-Sparks-1104](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104) patches 0103, 0105,
+  0111 and 0116, written for this engine's Python parser: a parameter without a type takes the object or array the
+  model wrote instead of its text; a call after prose that quotes `<tool_call>` is the call;
+  `TF_GLM_TOOL_CALL_GUARD=1` (off by default) keeps call markup out of a reply when the request could not have taken
+  the call; one log line for each rejected call. 175 CPU cases (`vince/tools/test_tool_calls.py`), 14 live ones
+  (`vince/tools/toolcheck_live.py`), tool-eval-bench seed 42: 96, as v2.5.
+
+### v2.8: a start under two minutes, and where the time goes
+
+- **The start takes 106-112 s** (six starts; v2.7 161 s, v2.5 309 s). Sampling rank 0's main thread during a start
+  showed 51 s in the DFlash2 drafter's load: the vision tower's fault again, 33 s in one tensor. A copy first
+  (`dflash2.py`).
+- **The heat band beside a reply.** While a reply was being written a hot head did not hold a waiting prompt's
+  chunks at all. Since v2.7 such a prompt fills in full chunks, close to a lone prefill's load, so the band now holds
+  its next chunk while the reply's rounds go on. Not seen hot here: the checks peak at 73 C and the band starts at 78.
+- **`TF_GLM_DRAFT_QUANT=mse`** (TensorFold's switch): the drafter's 4-bit copies with least-squares ranges. One
+  request, the server's own decode rate, replies identical: prose 93.9 -> 95.0 tok/s, story 74.3 -> 74.6, code 99.6
+  -> 100.0. The draft policy was swept again per request (`vince/results/draft-policy-sweep-v2.8.txt`): `fnc7:0.3` is
+  still the best within 1%.
+
+One prompt alone and one reply alone are where v2.5 left them (4,104 tok/s at 32k; 73 prose / 98 code whole request).
+The same day was spent finding out why, and the traces are in `vince/results`:
+
+- A cold 32k prompt (`trace-v2.8-32k.txt`, rank 0, 8.02 s): the main stream is busy 90.9% of the time. The 9.0% left
+  is about 1,500 waits of 0.2-1.5 ms for the other ranks' rows and partials: an exchange chain is two transfers of
+  about 22 MiB a link, some 6 ms, hidden under the other half's compute except for those tails. By kernel: routed
+  experts 34%, the dense FP8 projections 21%, the KDA recurrence 12.3%, the experts' combine 7.3%, MSA 6.5%.
+- A decode round (`decode-diag-v2.7.txt`): 26.0 ms = the verify forward 22.7 + the DFlash2 block 2.4 + the round's
+  message 0.4; the host adds nothing. A decode gather waits 9-10 polls (about a microsecond each) for a neighbour's
+  rows and 12-15 for the rank across the ring, on every rank alike: no rank lags, the rank across is one relay hop
+  later. Each further row of a window costs about 3.9 ms, the routed experts' weights read at memory bandwidth.
+- Tried and not adopted: prompt chunks of 16,384 rows, the most the engine takes (4,099 against 4,108 tok/s at 32k);
+  the KDA overlap again (4,040 against 4,106); `TF_GLM_MULTI_LONE=1` (the one-stream graphs are 0-4% faster by window
+  rows, but a lone stream then evicts other conversations' kept prompts: Mia's own reason for leaving it off); an
+  experiment that ran half A's MoE beside half B's KDA recurrence failed at its first prompt and was dropped, since
+  the trace bounds its gain at about 3%.
+
+At this GPU clock (capped at 2,200 MHz by choice, see [Requirements](#requirements)) the recipe is close to what its
+kernels give.
+
 ### Also in the image, switched off
 
 Measured slower or no faster here, or not measured yet; their code is in the overlay.
 
 - A bit-exact dequantize-plus-Triton GEMM for the 4-bit projections (`TF_GLM_PF_GEMM`): -2.7%.
 - The shared expert on whole rows: -4% (v1), -3% (v2.2). KDA projections overlapped with the other half's recurrence:
-  -1.3%. 128-member expert passes: -4%. Micro-batches off: -10%.
+  -1.3% (v1), -1.6% (v2.8). 128-member expert passes: -4%. Micro-batches off: -10%.
 - A site's fills written straight into the exchange's send slot (`TF_GLM_PF_SI`, after Christopher Owen's direct-stage
   idea): slower here, because it moves a copy from the side stream to the main one.
 - The short last chunk in halves, more blocks for the exchange's copies, another FP8 matmul tile: no gain.
@@ -469,10 +557,14 @@ Every check sends ordinary requests to the running server on `127.0.0.1:8000` an
 the server is idle, because prompt-cache reuse is switched off for their duration.
 
 - `vince/check.sh` checks the bits: greedy replies to five fixed prompts (short, 6k, 20k and 33k documents, and one
-  with thinking) must equal the saved ones of this mode, both one at a time and all five at once. Then it runs a short
-  decode check and the 8k, 16k and 32k prefill benchmark. `VINCE_MODE=exact vince/check.sh` compares with stock's
+  with thinking) must equal the saved ones of this mode, one at a time, all five at once, and (since v2.7) each one
+  sent while a story is being written, whose text must come out as alone too. Then it runs a short decode check and
+  the 8k, 16k and 32k prefill benchmark. `VINCE_MODE=exact vince/check.sh` compares with stock's
   replies.
-- `vince/check.sh full` adds the quality suite, the concurrency table and the 195k needle.
+- `vince/check.sh full` adds the quality suite, the concurrency table, cold prompts at once, a prompt beside a reply
+  being written, and the 195k needle.
+- `scripts/test-cpu.sh` (Mia's) runs `tests/cpu` without a GPU. `test_group_rows.py` and `test_heat_busy.py` run the
+  scheduler's real code over stand-in forwards: which prompt's rows each chunk holds, and what a hot head holds.
 - `vince/tools/xchg_test.py` is the exchange's own test: 320 exchanges, checked element by element on all four ranks
   inside the containers (`python xchg_test.py RANK MASTER PORT`).
 
@@ -489,8 +581,9 @@ with its output.
   (2026-11-08). The two decode switches of v2.1 are on in exact mode because they change no arithmetic. Exact mode
   was booted on v2.4 on 2026-11-11 and ran the 69 tool-call scenarios, but its bit-identity with stock was not
   re-checked then, and its prefill figures are v1's.
-- **The quality suite was not re-run after v1.** v2, v2.1, v2.2, v2.3, v2.4 and v2.5 give replies identical to the build that
-  passed it, so its results stand. The concurrency table and the 195k needle were last run on v2.2.
+- **The quality suite** was run again on 2026-11-16, on v2.5 and on v2.7: arithmetic without thinking 15/60, recall
+  19/19, thinking 40/40, as v1; every version since gives replies identical to the build that first passed it. The
+  concurrency table and the 195k needle were run again the same day on v2.5, v2.7 and v2.8.
 - **No KL divergence of its own.** Fast mode's distance from stock is known only through the quality checks above.
 - **A 12,288-row start hung once**, on 2026-11-08, on v1. On v2.2 the same size ran a soak without a hang (18 prompts
   of odd sizes from 3k to 100k, the reply checks, the 195k needle, a tool call, the concurrency table). If a prompt ever hangs, the fallback is `TF_GLM_PREFILL_ROWS=8192` (-2% at 32k).
@@ -503,7 +596,15 @@ with its output.
 - **Memory headroom.** After a start of v2.4 the four Sparks had 19.3 / 17.9 / 22.2 / 21.7 GiB available
   (`checks-v2.4-recipe-start.txt`; v2.3: 18.5 / 21.3 / 24.5 / 23.6); after the gate's runs the head had 9.4 GiB. Anything else you run on the Sparks
   has to fit in that.
-- **Several prompts at once** gain from v1's changes only (the concurrency table).
+- **Several prompts at once**: long ones run at a lone prompt's speed since v2.7; short ones (up to 1,536 tokens
+  each) still share a chunk, which is faster for them but takes two forwards when they have a kept point.
+- **One-request decode readings move by up to 3%.** On 2026-11-16 the same server read 70.8 / 95.4 tok/s (prose /
+  code, whole request) right after four minutes of mixed-load checks and 73.3 / 97.9 a few minutes later, at the same
+  26.2 ms a round by its own counters; a first start after a power-on read 74.4 / 99.0. Compare builds on the
+  server's counters (`vince/tools/ask.py`), rested, not on one whole-request figure.
+- **The heat band beside a reply** (v2.8) was tested on the CPU only: no check here reached 78 C.
+- **The whole `tests/cpu` folder** takes most of an hour on a Spark's small cores (the multi-rank tests); the
+  scheduler, heat-band and arithmetic-identity files (48 tests) pass and were the ones run for v2.7 and v2.8.
 - **The ring only.** The exchange needs four Sparks cabled as a ring; two or three Sparks, or four on a switch, run
   Mia's recipe as it is.
 - **The Zig engine is not used.** Mia's default engine is TensorFold's Zig engine; this recipe changes the Python
@@ -546,13 +647,17 @@ whole installation and on the rules you work under, and on checking the model's 
 - `start-vince.sh`, `stop-vince.sh`: start and stop.
 - `vince/local.sh.example`: the template of `scripts/local.sh`, your setup's values (not in git).
 - `vince/modes.sh`: the three modes and every switch they set. `.env`: two of Mia's settings, on.
-- `vince/overlay/`: what the image adds to Mia's: 30 changed or new TensorFold files and a launcher wrapper that can trace
+- `vince/overlay/`: what the image adds to Mia's: 35 changed or new TensorFold files and a launcher wrapper that can trace
   rank 0 with `TF_GLM_PF_NSYS=1`. Sources only, no compiled files.
-- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v2.5` on the four Sparks.
-- `vince/glm53-vince-v2.5.patch`: the same changes as a diff against the TensorFold package in Mia's image.
+- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v2.8` on the four Sparks.
+- `vince/glm53-vince-v2.8.patch`: the same changes as a diff against the TensorFold package in Mia's image.
 - `vince/check.sh`, `vince/tools/`: the checks and benchmarks (`bench2.py`, `ttft_scan.py` and `thermal.py` are the guarded ones
   v2.3 was measured with), plus `switches.sh` (the runtime switch file of the experiments), `editbench.py` (replies that repeat a file) and `deepheat.py` (long prompts back to back, with the head's temperature). `dbench.py` and `rep.py` read sparkDash's code prompts from a
   [sparkDash](https://github.com/MiaAI-Lab/sparkDash) checkout (`SPARKDASH_DIR`, default `~/sparkDash`).
+  Since v2.7: `concpf.py`, `arr.py` (cold prompts at once, mixed arrivals), `mixed.py` (a prompt beside a reply being
+  written), `mixsame.py` (the same-replies check for that case), `ask.py` (one request: first token, rounds, ms a
+  round from the server's counters), `polsweep2.py` (draft policies per request), `pf_trace_an.py` and
+  `pf_main_gaps.py` (the analysis of an nsys trace of a prompt), `test_tool_calls.py` and `toolcheck_live.py`.
 - `vince/extras/parakeet/`: the optional speech-to-text service (not started by the recipe).
 - `vince/results/`: the saved measurements behind every table here: `prefill-*.json`, `decode-*.json`,
   `concurrency-*.json`, `quality-*.json`, the session logs `checks-*.txt`, and the reference replies

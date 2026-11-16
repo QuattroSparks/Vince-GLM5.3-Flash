@@ -1,0 +1,54 @@
+=== same  08:32:23  temps C [52, 51, 50, 50] clocks [2190, 2190, 2190, 2190]
+think: 35 prompt tokens (0 cached), 320 out, 2.9 s
+same short
+same doc6k
+same doc20k
+same doc33k
+same think
+ALL IDENTICAL
+    done 08:32:48, server requests so far 13
+=== conc  08:33:03  temps C [56, 55, 53, 53] clocks [2190, 2190, 2190, 2190]
+short same 12.4 s {'cached_tokens': 0}
+doc6k same 9.3 s {'cached_tokens': 0}
+doc20k same 29.6 s {'cached_tokens': 0}
+doc33k same 28.1 s {'cached_tokens': 0}
+think same 19.8 s {'cached_tokens': 0}
+CONCURRENT == SOLO
+    done 08:33:34, server requests so far 18
+=== decode  08:33:49  temps C [58, 56, 55, 55] clocks [2190, 2190, 2190, 2190]
+decode prose: median 74.4 tok/s (73.5, 74.4, 74.5)
+decode code: median 99.0 tok/s (99.6, 99.0, 98.8)
+    done 08:34:18, server requests so far 24
+=== prefill  08:34:33  temps C [58, 56, 55, 55] clocks [2190, 2190, 2190, 2190]
+== size 8192: median 3,903 tok/s (min 3,897, max 3,908, n 3)
+== size 16384: median 4,009 tok/s (min 4,008, max 4,015, n 3)
+== size 32768: median 4,113 tok/s (min 4,104, max 4,119, n 3)
+discarded 0 runs other requests got into; peak C [74, 66, 68, 61], MHz [2190, 2190, 2190, 2190], cooling waits 0 s, thermal slowdown added ms [0, 0, 0, 0]
+    done 08:35:34, server requests so far 34
+=== rep  08:35:49  temps C [57, 58, 57, 57] clocks [2190, 2190, 2190, 2190]
+[base] story    median   74.2  min   73.9  max   74.3  (74.2, 73.9, 74.3, 74.2)
+[base] conc1    median   72.0  min   70.4  max   76.3  (71.9, 70.4, 72.1, 76.3)
+[base] sdprose  median   91.9  min   91.4  max   92.4  (92.1, 91.7, 92.4, 91.4)
+[base] sd07     median   92.3  min   91.8  max   92.3  (92.3, 91.8, 92.3, 92.2)
+[base] code     median   99.0  min   98.9  max   99.0  (99.0, 98.9, 99.0)
+    done 08:37:15, server requests so far 54
+=== quality  08:37:30  temps C [57, 60, 58, 58] clocks [2190, 2190, 2190, 2190]
+arith: 15/60 correct
+recall: 19/19 correct
+think: 40/40 correct
+flips: 30 of 79 replies differ from the reference
+    done 08:40:50, server requests so far 173
+=== concb  08:41:05  temps C [62, 62, 59, 60] clocks [2190, 2190, 2190, 2190]
+prefill c1: 8025 prompt tokens in 2.08 s = 3,866 tok/s aggregate
+prefill c2: 16049 prompt tokens in 5.24 s = 3,061 tok/s aggregate
+prefill c4: 32103 prompt tokens in 10.41 s = 3,085 tok/s aggregate
+prefill c8: 64203 prompt tokens in 20.73 s = 3,097 tok/s aggregate
+decode  c1: 256 tokens in 3.80 s = 67.4 tok/s aggregate
+decode  c2: 512 tokens in 5.09 s = 100.7 tok/s aggregate
+decode  c4: 1024 tokens in 7.40 s = 138.5 tok/s aggregate
+decode  c8: 2048 tokens in 11.61 s = 176.4 tok/s aggregate
+    done 08:42:12, server requests so far 203
+=== needle  08:42:27  temps C [60, 60, 57, 58] clocks [2190, 2190, 2190, 2190]
+vince-check: needle 194851 tok, prefill 48.5672 s, total 50.0 s, answer 'violet-harbor-7291': CORRECT
+    done 08:43:18, server requests so far 204
+=== END 08:43:18  temps C [72, 69, 69, 66] clocks [2184, 2190, 2184, 2190]
