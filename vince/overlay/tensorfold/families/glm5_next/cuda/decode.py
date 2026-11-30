@@ -688,9 +688,9 @@ def prefill_chunk(e: Engine, prompt: Sequence[int], start: int, R: int, *, draft
     if drafter is not None:
         skip = tap_skip(drafter, R)
         if skip:
-            drafter.add_taps(torch.cat([t[skip:R] for t in b.taps], dim=1), skip=skip)
+            drafter.add_taps(tuple(t[skip:R] for t in b.taps), skip=skip)
         else:
-            drafter.add_taps(e.tap_rows(R, b))
+            drafter.add_taps(tuple(t[:R] for t in b.taps))
     if mtp:
         nxt = list(prompt[start + 1:start + R + 1])
         if nxt:
@@ -716,9 +716,9 @@ def prefill_chunk_steps(e: Engine, prompt: Sequence[int], start: int, R: int, *,
     if drafter is not None:
         skip = tap_skip(drafter, R)
         if skip:
-            drafter.add_taps(torch.cat([t[skip:R] for t in b.taps], dim=1), skip=skip)
+            drafter.add_taps(tuple(t[skip:R] for t in b.taps), skip=skip)
         else:
-            drafter.add_taps(e.tap_rows(R, b))
+            drafter.add_taps(tuple(t[:R] for t in b.taps))
     with prof.timed("commit"):
         commit(w, st, b, R, R)
     return out
@@ -996,7 +996,7 @@ def dflash_decode(e: Engine, drafter, pending: int, count: int, sampling: Sampli
         t3 = time.perf_counter()
         commit(w, st, b, R, keep)
         t4 = time.perf_counter()
-        drafter.add_taps(e.tap_rows(keep))
+        drafter.add_taps(tuple(t[:keep] for t in e.buf.taps))
         t5 = time.perf_counter()
         rounds += 1
         drafted += len(drafts)

@@ -1,5 +1,55 @@
 # Changelog
 
+## Vince GLM5.3 Flash v2.9 (2026-11-30): prefill + decode kernel upgrades and 3-stage Tensor-Core chunked KDA
+
+Image `tensorfold-glm53:vince-v2.9` (overlay label `9754a63e21bf`). Built on Mia's AI Lab's recipe, Mia's `0078` `exl3p`
+prompt kernel improvements, and Ash Hart / TensorFold / b12x.
+
+- **Bit-exact prefill kernel wins** (0 mismatches vs v2.8 when `TF_GLM_KDA_TC=0`):
+  - Adapted Mia's `0078` `exl3p` prompt kernels in `exl3.cu` (`NBA` 1..8, 4-stage pipeline for `SHX`/`down`,
+    double-buffered `A`, `PromptTLoads`, `mcg2_p`, `decode_a8`, `fwht128f`), plus vectorized `rot_rows_vec_kernel`.
+  - Replaced Triton FP8 activation quantization with a single-pass register-buffered CUDA kernel `qmm_quantize_rows`
+    (`qmm_prefill8.cu`, `qmm.cpp`, `qmm.py`, `hcsplit.py`) preserving Triton's exact top-down reduction tree
+    (0 mismatches across 12,288 rows at 240.2 GB/s).
+  - Eliminated intermediate DFlash2 tap copies (`decode.py`, `dflash2.py`, `dflash2_multi.py`, `multi.py`,
+    `multi_prefill.py`, `verify.py`) via tuple passing + `torch.cat(..., out=...)`.
+- **Bit-exact decode kernel wins** (0 mismatches vs v2.8 when `TF_GLM_KDA_TC=0`):
+  - Fused RoCE `gather_hc_post_kernel` (opt-out `TF_GLM_ROCE_FUSE=0`; 0 mismatches across 10.5M bf16 elems) and
+    `gather_sum_bf16_kernel` (`roce.cu`, `roce.cpp`, `roce.py`, `forward.py`, `dflash2.py`), cutting DFlash2 block
+    time from 2.17 -> 2.11-2.12 ms and verify-6 from 30.48 -> 29.57 ms.
+  - Vectorized `float4` state loads/stores in `kda.cu`.
+  - Kept `TF_GLM_DRAFT_QUANT=mse` as default (also added opt-in `TF_GLM_DRAFT_QUANT=fp8|bf16`, `TF_GLM_DRAFT_GS=32`,
+    and `TF_GLM_DRAFT_HEAD_Q4=1` in `qmm.py` / `weights.py`; `fp8` drafter doubled DRAM reads and regressed c8 decode
+    from 176.1 -> 161.2 tok/s and sparkDash prose, so `mse` stays default).
+- **3-stage Tensor-Core chunked KDA (`TF_GLM_KDA_TC=1`, default on; set `TF_GLM_KDA_TC=0` for bit-exact v2.8 replies)**:
+  - New `kda_chunk_tc.cu` wired into `kda_chunk.cpp` / `kda_chunked.py` / `forward.py`.
+  - Uses all 48 SMs on GB10 across all three stages: `prep_v3_kernel` (16-warp conv+SiLU+L2+midpoint-centered TF32
+    `mma.m16n8k8` + FP16 `mma.m16n8k16` for `W`/`U`), `recur_v3_kernel` (`grid=(3, H)=48` blocks = 1.000 block/SM,
+    2-stage `cp.async`, zero-shuffle FP16 `mma.m16n8k16` + `ldmatrix.x4` with per-warp dynamic scaling and FP32 state
+    `S` in registers), and DRAM-bandwidth-saturated `norm_v3_kernel` (234 GB/s).
+  - Offline benchmark: **2.05x faster KDA** (4.522 -> 2.211 ms at 5,461 rows; 5.045 -> 2.547 ms at 6,144 rows),
+    `state_relRMSE = 0.00037-0.00041` vs float64 across normal and extreme decay/scale cases, 0 mismatches on
+    chunk-boundary split invariance.
+- **Opt-in BF16-sourced W8A8 dense prefill (`TF_GLM_PF_W8=1`, default `0`)**:
+  - Adds +4-6% extra prefill (8k 4,143 / 16k 4,253 / 32k 4,307 tok/s, 195k needle 46.93 s, 19/19 recall, 40/40 think,
+    8/8 toolcheck) with 3.0x lower per-matrix quantization error vs Q4, at ~2.5 GiB extra VRAM/rank.
+  - Kept off by default so prefill and decode share identical Q4 dense weights (mixing W8 prefill + Q4 decode shifted
+    zero-CoT `arith` exact-match vs W4A16 exact from 30/60 -> 12/60; with `TF_GLM_PF_W8=0` it is 28/60).
+- **Gate (`vince/results/checks-v2.9-gate.txt`, `replies-v2.9.json`, `quality-v2.9.json`, `prefill-v2.9.json`,
+  `concurrency-v2.9.json`)**:
+  - Boot time: **107.2-109.2 s** (v2.8: 112.4 s).
+  - Prefill (`--seed 777`): 8k **3,979** (+2.1% vs v2.8's 3,898), 16k **4,100** (+2.1% vs 4,016), 32k **4,182**
+    (+1.3% vs 4,130).
+  - Concurrent prefill (`conc_bench` c1/c2/c4/c8): **3,955 / 4,017 / 4,013 / 4,026** (+3.5-4.0% vs v2.8); cold
+    `concpf` 2/4/8x8k **3,937 / 3,935 / 3,922** (+1.7% vs 3,871 / 3,871 / 3,878).
+  - 32k prompt beside a writer (`mixed.py`): **2,974 tok/s** (+5.0% vs v2.8's 2,832), writer after **82.1 tok/s**
+    (v2.8: 76.5).
+  - Decode: `decode_check` prose **76.0-76.3** (+1.6-2.0% vs v2.8's 74.8) / code **99.0-99.5** (v2.8: 99.9); `rep`
+    story **76.5** (+1.9% vs 75.1), `sdprose` **104.5** (+12.2% vs 93.1), `code` **99.6** (tied); `conc_bench` decode
+    c1/c2/c4/c8 **67.8 / 99.3 / 137.4 / 183.1 tok/s** (**+4.0% / +7.0 tok/s** at c8 vs v2.8's 176.1).
+  - Quality & determinism: **recall 19/19**, **think 40/40**, **toolcheck_live 8/8 PASS**, **195k needle CORRECT**
+    (`violet-harbor-7291`), **CONCURRENT == SOLO (5/5)**, **BESIDE A WRITER == SOLO (5/5)**.
+
 ## Vince GLM5.3 Flash v2.8 (2026-11-16): a start under two minutes, the heat band beside a reply; where the time goes now
 
 Image `tensorfold-glm53:vince-v2.8` (overlay label `c9e776e4a660`). No reply changes

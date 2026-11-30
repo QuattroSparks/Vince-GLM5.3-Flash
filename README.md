@@ -15,13 +15,13 @@ patches). A git detail, so nobody is misled by a name: she keeps that setup on a
 that branch also carries her newer Zig engine, and there is no separate Python branch. The fork starts at her
 commit `697d8e9` there, and runs and changes the Python engine only; the Zig engine is never started. On top comes one
 more image layer: her checkpoint, her engine and patches and her scripts are used as they are (two small edits to her
-scripts are listed in `NOTICE`), and the layer changes 35 TensorFold files so that a long prompt is read **about
+scripts are listed in `NOTICE`), and the layer changes 48 TensorFold files so that a long prompt is read **about
 70-85% faster** than her build reads it on the same four Sparks. It is for people who already run, or want to run,
 Mia's four-Spark ring and send it long prompts: agents, documents, code bases.
 
 | | Mia's stock build | This recipe, `exact` mode | This recipe, `fast` mode (default) |
 |---|---:|---:|---:|
-| Prefill, 32k-token prompt | 2,412 tok/s | 2,842 tok/s | **4,088 tok/s** |
+| Prefill, 32k-token prompt | 2,412 tok/s | 2,842 tok/s | **4,182 tok/s** |
 | Replies | the reference | bit-identical to stock | not bit-identical; quality-checked |
 
 Since v2.4 (2026-11-11) the layer also carries three GLM changes adapted from upstream TensorFold 1.2.6: verify
@@ -34,12 +34,23 @@ bring none of their own. With the defaults every reply is v2.4's. The same day t
 Mia's stock build on four of sparkDash's quality categories: level on all four
 ([v2.5](#v25-optional-tool-call-rules-and-a-quality-comparison-with-stock)).
 
-v2.7 and v2.8 (2026-11-16, the current image) are about a server in use, and change no reply. It starts in under two
+v2.7 and v2.8 (2026-11-16) are about a server in use, and change no reply. It starts in under two
 minutes instead of five. Several cold prompts that arrive together are read at 3,890 tok/s in all instead of 3,080.
 A prompt that arrives while a reply is being written is read a quarter faster, and that reply keeps almost twice its
 speed. The tool-call parser takes three cases it missed
 ([v2.7](#v27-a-start-in-half-the-time-and-prompts-that-arrive-while-the-server-is-busy),
 [v2.8](#v28-a-start-under-two-minutes-and-where-the-time-goes)).
+
+v2.9 (2026-11-30, the current image) upgrades both prefill and decode kernels on top of v2.8: Mia's `0078` `exl3p`
+prompt kernels + vectorized `rot_rows`, single-pass CUDA FP8 activation quantization (`qmm_quantize_rows`), zero-copy
+DFlash2 tap passing, fused RoCE `gather_hc_post` + `gather_sum_bf16`, vectorized `float4` KDA state, and a 3-stage
+all-48-SM Tensor-Core chunked KDA kernel (`TF_GLM_KDA_TC=1`, 2.05x faster KDA; set `TF_GLM_KDA_TC=0` for bit-exact
+v2.8 replies). Measured at the 2,200 MHz GPU clock cap: solo prefill **3,979 / 4,100 / 4,182 tok/s** (8k/16k/32k),
+concurrent prefill **3,955–4,026 tok/s** (+3.5–4.0%), 32k mixed prefill beside a writer **2,974 tok/s** (+5.0%),
+decode prose **76.0–76.3 tok/s** (sparkDash prose **104.5 tok/s**, +12.2%), concurrent c8 decode **183.1 tok/s**
+(+4.0% / +7.0 tok/s), boot in **107–109 s**, with **19/19 recall**, **40/40 think**, **8/8 live tool checks**,
+**195k needle correct**, and **5/5 concurrent & beside-writer identical** (`vince/results/checks-v2.9-gate.txt`).
+An opt-in BF16-sourced W8A8 dense prefill mode (`TF_GLM_PF_W8=1`, off by default) adds another +4–6% prefill.
 
 Everything underneath is documented by Mia in [`README-Mia.md`](README-Mia.md): the ring's cabling and addresses, the
 KV pool, vision, the API, every setting. Whose work each part is: [Credits](#credits) and
@@ -647,10 +658,10 @@ whole installation and on the rules you work under, and on checking the model's 
 - `start-vince.sh`, `stop-vince.sh`: start and stop.
 - `vince/local.sh.example`: the template of `scripts/local.sh`, your setup's values (not in git).
 - `vince/modes.sh`: the three modes and every switch they set. `.env`: two of Mia's settings, on.
-- `vince/overlay/`: what the image adds to Mia's: 35 changed or new TensorFold files and a launcher wrapper that can trace
+- `vince/overlay/`: what the image adds to Mia's: 48 changed or new TensorFold files and a launcher wrapper that can trace
   rank 0 with `TF_GLM_PF_NSYS=1`. Sources only, no compiled files.
-- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v2.8` on the four Sparks.
-- `vince/glm53-vince-v2.8.patch`: the same changes as a diff against the TensorFold package in Mia's image.
+- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v2.9` on the four Sparks.
+- `vince/glm53-vince-v2.9.patch`: the same changes as a diff against the TensorFold package in Mia's image.
 - `vince/check.sh`, `vince/tools/`: the checks and benchmarks (`bench2.py`, `ttft_scan.py` and `thermal.py` are the guarded ones
   v2.3 was measured with), plus `switches.sh` (the runtime switch file of the experiments), `editbench.py` (replies that repeat a file) and `deepheat.py` (long prompts back to back, with the head's temperature). `dbench.py` and `rep.py` read sparkDash's code prompts from a
   [sparkDash](https://github.com/MiaAI-Lab/sparkDash) checkout (`SPARKDASH_DIR`, default `~/sparkDash`).

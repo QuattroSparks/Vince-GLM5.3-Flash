@@ -466,12 +466,19 @@ class State:
 
 
 # -- blocks ---------------------------------------------------------------------------------------------------
-def gather(w: Weights, b: Buffers, R: int) -> torch.Tensor:
-    """Every rank's fp32 partial b.part[:R] in rank order: [world, R, D] (summed rank 0 first by the consumer)."""
+ROCE_FUSE = (__import__("os").environ.get("TF_GLM_ROCE_FUSE", "1").strip() or "1") != "0"
+
+
+def gather(w: Weights, b: Buffers, R: int) -> torch.Tensor | None:
+    """Every rank's fp32 partial b.part[:R] in rank order: [world, R, D] (summed rank 0 first by the consumer),
+    or None when fused RoCE gather_hc_post already updated b.x[:R] in place."""
 
     d = b.part.shape[1]
     if w.comm is None:
         return b.part[:R].view(1, R, d)
+    if getattr(b, "_hc_fuse", False) and hasattr(w.comm, "all_gather_hc_post"):
+        if w.comm.all_gather_hc_post(b.part[:R], b.x[:R], b.post[:R], b.comb[:R]):
+            return None
     out = b.gath[:b.world * R * d]
     w.comm.all_gather(b.part[:R].reshape(-1), out)
     return out.view(b.world, R, d)
@@ -488,6 +495,9 @@ def mm(b: Buffers, x: torch.Tensor, q, xs: torch.Tensor | None, out: torch.Tenso
             tile = 0
             if PF8_TILE and -(-x.shape[0] // 128) * -(-q.n // 128) <= PF8_TILE_BLOCKS:
                 tile = PF8_TILE       # pf switch pf8_tile: another tile for calls of few 128x128 blocks (same bits)
+            if q.w8 is not None:
+                x8, _, a = shared.quantize_rows(xc, q.gs, need_xs=False)
+                return shared.prefill_matmul8w((x8, a), q.w8, q.w8_scales, q.n, q.gs, f32=f32, out=out, tile=tile)
             return shared.prefill_matmul8(shared.quantize_rows(xc, q.gs), q, f32=f32, out=out, tile=tile)
         if pf_gemm.ENABLED and x.shape[0] >= pf_gemm.MIN_ROWS:
             return pf_gemm.prefill_matmul(x, q, f32=f32, out=out)   # TF_GLM_PF_GEMM=1: the same bits
@@ -549,7 +559,11 @@ def kda_front(layer: LayerW, b: Buffers, lo: int, hi: int) -> None:
     sp = b.split
     if sp is not None and sp.active and getattr(sp, "quanted", False):
         # TF_GLM_PF_KQ: every row's quantized input came from its owner (the same kernel on the same row)
-        shared.prefill_matmul8((b.nq8[lo:hi], b.nqs[lo:hi], b.nqa[lo:hi].reshape(-1)), k.proj, f32=False, out=p)
+        if k.proj.w8 is not None:
+            shared.prefill_matmul8w((b.nq8[lo:hi], b.nqa[lo:hi].reshape(-1)), k.proj.w8, k.proj.w8_scales,
+                                    k.proj.n, k.proj.gs, f32=False, out=p)
+        else:
+            shared.prefill_matmul8((b.nq8[lo:hi], b.nqs[lo:hi], b.nqa[lo:hi].reshape(-1)), k.proj, f32=False, out=p)
     else:
         mm(b, b.normed[lo:hi], k.proj, b.xs[lo:hi], p)
     mm(b, p[:, k.fa_off:k.fa_off + 128], k.fb, None, b.ka[lo:hi])
@@ -1037,9 +1051,13 @@ def prompt_arith_code(split=None) -> list[int]:
     from . import hcsplit
     from .exl3_mm import prompt_kernels
 
+    from . import kda_chunked
+
     partials = "fp32" if split is None else split.partials
+    kda_code = int(kda_mod.CHUNKED) + (2 if kda_mod.CHUNKED and kda_chunked.TC else 0)
+    fp8_code = int(PF_FP8) + (2 if PF_FP8 and qmm.PF_W8 else 0)
     return [hcsplit.PARTIALS.index(partials), int(msa.ENABLED), int(prompt_kernels()), int(latent.SPARSE_ONEPASS),
-            int(latent.PROMPT_MMA), int(glue.HC_MMA), int(kda_mod.CHUNKED), int(PF_FP8), int(PF_EY16)]
+            int(latent.PROMPT_MMA), int(glue.HC_MMA), kda_code, fp8_code, int(PF_EY16)]
 
 
 def layer_forward(layer: LayerW, w: Weights, st: State, b: Buffers, R: int, nch: int | None = None,
@@ -1055,16 +1073,23 @@ def layer_forward(layer: LayerW, w: Weights, st: State, b: Buffers, R: int, nch:
     # chunk. Decode windows, verify and the MTP head keep fp32 partials.
     sp = getattr(b, "split", None)
     rnd = bool(b.prefill and sp is not None and getattr(sp, "round", False))
-    glue.hc_pre(x, h.fn, h.base, h.scale, layer.in_norm, b.normed[:R], b.xs[:R], b.post[:R], b.comb[:R],
-                b.hcpart[:R], c.eps, c.hc_eps, c.hc_iters, prompt=b.prefill)
-    g = mixer(layer) if mixer is not None else _mixer(layer, w, st, b, R, nch, host_pos, sparse_np)
-    with prof.timed("hc"):
-        glue.hc_post(x, x, g, b.post[:R], b.comb[:R], round_parts=rnd)
-        h = layer.ffn_hc
-        glue.hc_pre(x, h.fn, h.base, h.scale, layer.post_norm, b.normed[:R], b.xs[:R], b.post[:R], b.comb[:R],
+    fuse = ROCE_FUSE and not b.prefill and not rnd and c.streams == 4 and w.comm is not None
+    b._hc_fuse = fuse
+    try:
+        glue.hc_pre(x, h.fn, h.base, h.scale, layer.in_norm, b.normed[:R], b.xs[:R], b.post[:R], b.comb[:R],
                     b.hcpart[:R], c.eps, c.hc_eps, c.hc_iters, prompt=b.prefill)
-    g = _ffn(layer, w, b, R)
-    glue.hc_post(x, x, g, b.post[:R], b.comb[:R], round_parts=rnd)
+        g = mixer(layer) if mixer is not None else _mixer(layer, w, st, b, R, nch, host_pos, sparse_np)
+        with prof.timed("hc"):
+            if g is not None:
+                glue.hc_post(x, x, g, b.post[:R], b.comb[:R], round_parts=rnd)
+            h = layer.ffn_hc
+            glue.hc_pre(x, h.fn, h.base, h.scale, layer.post_norm, b.normed[:R], b.xs[:R], b.post[:R], b.comb[:R],
+                        b.hcpart[:R], c.eps, c.hc_eps, c.hc_iters, prompt=b.prefill)
+        g = _ffn(layer, w, b, R)
+        if g is not None:
+            glue.hc_post(x, x, g, b.post[:R], b.comb[:R], round_parts=rnd)
+    finally:
+        b._hc_fuse = False
 
 
 def split_layer_steps(w: Weights, st: State, b: Buffers, R: int, nch: int | None, host_pos: int | None,

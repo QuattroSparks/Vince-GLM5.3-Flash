@@ -174,7 +174,7 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 
   Added: start-vince.sh, stop-vince.sh, .gitignore, .env (two of the project's own settings switched on) and the
   folder vince/ (modes.sh, local.sh.example, build-image.sh, check.sh, CREDITS.md, tools/, results/, overlay/ and the
-  diff glm53-vince-v2.8.patch); docs/img/v2.4-sparkdash-*.png (three screenshots of this fork's measurements).
+  diff glm53-vince-v2.9.patch); docs/img/v2.4-sparkdash-*.png (three screenshots of this fork's measurements).
   Changed: README.md is this fork's (the project's README is kept as README-Mia.md); CHANGELOG.md has this fork's
   entries on top; this section of NOTICE. start.sh: the COPY_MAX check allows up to TF_GLM_MAX_ROWS - 1 (was 15).
   scripts/config.sh: TF_GLM_WIDE_GRAPHS reads WIDE_GRAPHS when it is set. .github/: the issue and pull-request
@@ -189,13 +189,13 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 vince/overlay (modified TensorFold files)
   The files under vince/overlay/tensorfold/ are files of TensorFold v0.6.0 as this project's patches/ leave them,
   modified further by this fork; vince/build-image.sh copies them over the installed package in an image layer on
-  top of the project's image. vince/glm53-vince-v2.8.patch is the diff of this fork's changes against that package.
+  top of the project's image. vince/glm53-vince-v2.9.patch is the diff of this fork's changes against that package.
   They stay under TensorFold's licenses as described above (Apache-2.0, and for code written before 0.6.0 its MIT
   notice: keep TensorFold's NOTICE and the copyright and permission notice above with any copy), with the changes of
   patches/ under Apache-2.0 as credited above (among them, in exl3.cu, exl3.cpp and exl3_mm.py, the decode loads
   adapted from Jay Leaton's glm53-tensorfold-spark), and this fork's changes under Apache-2.0.
   New files of this fork there: pf_xchg.cu, pf_xchg.cpp, pf_xchg.py, pf_xchg_proxy.c, pf_dequant.cu, pf_dequant.cpp,
-  pf_gemm.py, pf_switches.py, dec_tune.py, and the launcher wrapper vince/overlay/extra/bin/tensorfold (TensorFold's
+  pf_gemm.py, pf_switches.py, dec_tune.py, kda_chunk_tc.cu, and the launcher wrapper vince/overlay/extra/bin/tensorfold (TensorFold's
   console script with an optional profiler start).
 
 b12x
@@ -254,6 +254,17 @@ The start, prompts that arrive while the server is busy, the heat band beside a 
   vince/overlay/tensorfold/vision/glm.py and families/glm5_next/cuda/dflash2.py (a copy before the move to the
   GPU, one line each), multi.py (TF_GLM_PF_GROUP_ROWS, TF_GLM_PF_BUSY_ROWS, the heat band's hook), pf_switches.py
   (two keys) and engine.py (one log line): this fork's own changes to TensorFold's and the project's files.
+
+Prefill and decode kernel upgrades and 3-stage Tensor-Core chunked KDA (v2.9, 2026-11-30)
+  vince/overlay/tensorfold/families/glm5_next/cuda/exl3.cu adapts Mia's AI Lab's 0078 exl3p prompt kernel
+  improvements (Apache-2.0) and adds vectorized rot_rows. vince/overlay/tensorfold/cuda/kernels/qmm_prefill8.cu,
+  qmm.cpp, qmm.cu and qmm.py add single-pass CUDA qmm_quantize_rows matching Triton's exact reduction tree.
+  vince/overlay/tensorfold/cuda/roce.cu, roce.cpp and roce.py add fused gather_hc_post and gather_sum_bf16 kernels
+  (following b12x's one-shot RoCE protocol). vince/overlay/tensorfold/families/glm5_next/cuda/kda.cu vectorizes state
+  loads/stores; kda_chunk_tc.cu (new file) adds 3-stage all-48-SM Tensor-Core chunked KDA (TF_GLM_KDA_TC=1);
+  qmm.py, weights.py, l2pf.py, verify.py, forward.py, decode.py, dflash2.py, dflash2_multi.py, multi.py,
+  multi_prefill.py, hcsplit.py, kda_chunk.cpp, kda_chunked.py and engine.py wire zero-copy DFlash2 tap passing,
+  opt-in BF16-sourced W8A8 dense prefill (TF_GLM_PF_W8=1, off by default), and opt-in drafter quantization switches.
 
 A note on the DFlash2 drafter's licence
   The project's NOTICE above records CC BY-NC-ND 4.0 for incoai/GLM-5.3-Flash-DFlash2. Its model card read on

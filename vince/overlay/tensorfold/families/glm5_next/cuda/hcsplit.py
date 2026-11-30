@@ -726,8 +726,9 @@ class HcSplit:
 
         b, c = self.b, self.w.cfg
         mine = self.mine()
+        use_w8 = quant is not None and getattr(quant, "w8", None) is not None
         outs = [b.taps[slot] for slot in taps] + ([b.hidden] if final else []) + \
-            ([b.nq8, b.nqs, b.nqa] if quant is not None else [b.normed] if hc is not None and share else []) + \
+            (([b.nq8, b.nqa] if use_w8 else [b.nq8, b.nqs, b.nqa]) if quant is not None else [b.normed] if hc is not None and share else []) + \
             ([b.pick, b.wts] if router is not None else [])
         for j, (off, n) in enumerate(self.pieces):
             lo, hi = mine + off, mine + off + n
@@ -745,8 +746,7 @@ class HcSplit:
             if quant is not None:                       # shared.quantize_rows's launch, into the row buffers
                 from tensorfold.cuda.kernels import qmm as _shared
                 xn = b.normed[lo:hi]
-                _shared._quantize_rows[(hi - lo,)](xn, b.nq8[lo:hi], b.nqs[lo:hi], b.nqa[lo:hi], xn.stride(0),
-                                                   K=xn.shape[1], GS=quant.gs, BK=256, num_warps=4)
+                _shared.quantize_rows_into(xn, b.nq8[lo:hi], None if use_w8 else b.nqs[lo:hi], b.nqa[lo:hi].reshape(-1), quant.gs)
             if outs:
                 self._swap_rows(j, outs)
 

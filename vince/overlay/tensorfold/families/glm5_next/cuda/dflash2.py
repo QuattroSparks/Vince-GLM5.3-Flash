@@ -387,6 +387,10 @@ class Drafter:
         part = _mm(x.contiguous(), q, xs, f32=True)
         if self.world == 1 or self.w.comm is None:
             return part.to(torch.bfloat16)
+        if hasattr(self.w.comm, "all_gather_sum_bf16") and (__import__("os").environ.get("TF_GLM_ROCE_FUSE", "1") != "0"):
+            out = torch.empty(part.shape, dtype=torch.bfloat16, device=self.dev)
+            if self.w.comm.all_gather_sum_bf16(part.reshape(-1), out.reshape(-1)):
+                return out
         got = torch.empty((self.world * part.numel(),), dtype=torch.float32, device=self.dev)
         self.w.comm.all_gather(part.reshape(-1), got)
         g = got.view(self.world, *part.shape)
@@ -428,15 +432,19 @@ class Drafter:
         self.pos_dev += n
 
     @torch.no_grad()
-    def add_taps(self, taps: torch.Tensor) -> None:
-        """Committed rows' taps [n, 5 * D] (bf16) at positions context_end, context_end + 1, ..."""
+    def add_taps(self, taps: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        """Committed rows' taps [n, 5 * D] (or tuple of [n, D] layer slices) at context_end, ..."""
 
-        for start in range(0, taps.shape[0], self.tap_in.shape[0]):
-            part = taps[start:start + self.tap_in.shape[0]]
-            n = part.shape[0]
+        nrows = taps[0].shape[0] if isinstance(taps, tuple) else taps.shape[0]
+        for start in range(0, nrows, self.tap_in.shape[0]):
+            stop = min(start + self.tap_in.shape[0], nrows)
+            n = stop - start
             if self.context_end + n > self.capacity:
                 raise ValueError("drafter context past its capacity")
-            self.tap_in[:n].copy_(part)
+            if isinstance(taps, tuple):
+                torch.cat([t[start:stop] for t in taps], dim=1, out=self.tap_in[:n])
+            else:
+                self.tap_in[:n].copy_(taps[start:stop])
             g = self.tap_graphs.get(n)
             if g is not None:
                 g.replay()

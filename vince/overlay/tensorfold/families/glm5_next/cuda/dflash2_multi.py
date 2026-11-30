@@ -338,8 +338,11 @@ class MultiDrafter:
         h[2 * Tm + St:].zero_()
         off = 0
         for j, (c, part, p0) in enumerate(pieces):
-            r = part.shape[0]
-            self.tap_in[off:off + r].copy_(part)
+            r = part[0].shape[0] if isinstance(part, tuple) else part.shape[0]
+            if isinstance(part, tuple):
+                torch.cat(part, dim=1, out=self.tap_in[off:off + r])
+            else:
+                self.tap_in[off:off + r].copy_(part)
             p = torch.arange(p0, p0 + r, dtype=torch.int64)
             h[off:off + r] = p
             h[Tm + off:Tm + off + r] = c.slot * self.cap + (p % self.d.ring if self.d.ring else p)
@@ -361,7 +364,7 @@ class MultiDrafter:
         else:
             self._taps_compute(T)
         for c, part, p0 in pieces:
-            c.context_end = p0 + part.shape[0]
+            c.context_end = p0 + (part[0].shape[0] if isinstance(part, tuple) else part.shape[0])
 
     @torch.no_grad()
     def commit(self, items: Sequence[tuple[DraftContext, torch.Tensor]]) -> None:
@@ -373,15 +376,18 @@ class MultiDrafter:
             if c.owner is not self or c.slot in seen:
                 raise ValueError("commit takes each of this drafter's streams at most once")
             seen.add(c.slot)
-            if c.context_end + taps.shape[0] > c.capacity:
+            nrows = taps[0].shape[0] if isinstance(taps, tuple) else taps.shape[0]
+            if c.context_end + nrows > c.capacity:
                 raise ValueError("drafter context past its capacity")
-        pieces: list[tuple[DraftContext, torch.Tensor, int]] = []
+        pieces: list[tuple[DraftContext, torch.Tensor | tuple[torch.Tensor, ...], int]] = []
         used = 0
         for c, taps in items:
+            nrows = taps[0].shape[0] if isinstance(taps, tuple) else taps.shape[0]
             start, end = 0, c.context_end
-            while start < taps.shape[0]:
-                take = min(taps.shape[0] - start, self.t_max - used)
-                pieces.append((c, taps[start:start + take], end))
+            while start < nrows:
+                take = min(nrows - start, self.t_max - used)
+                sl = tuple(t[start:start + take] for t in taps) if isinstance(taps, tuple) else taps[start:start + take]
+                pieces.append((c, sl, end))
                 start, end, used = start + take, end + take, used + take
                 if used == self.t_max:
                     self._launch_taps(pieces)

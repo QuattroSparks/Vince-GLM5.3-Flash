@@ -165,7 +165,7 @@ If this recipe saves you time, the thanks belong to them first.
   notices and adds a section stating what this fork changed (Apache-2.0, section 4).
 - The files in `vince/overlay` are modified TensorFold v0.6.0 files as Mia's 106 patches leave them, so they stay
   under TensorFold's licences (Apache-2.0, and its MIT notice for code written before v0.6.0), with Mia's and her
-  contributors' changes under Apache-2.0. `vince/glm53-vince-v2.8.patch` shows every change this fork made to them.
+  contributors' changes under Apache-2.0. `vince/glm53-vince-v2.9.patch` shows every change this fork made to them.
 - b12x, christopherowen/dgx-spark-networking: Apache-2.0 (code adapted, as listed above). dsgx10, pico-dgx-ds4: MIT
   (ideas only, no code).
 - Every licence in the table was read again at its source on 2026-11-12 (the repositories' licence files and the

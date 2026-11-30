@@ -840,15 +840,19 @@ class GlmEngine:
         if rank == 0 and kv != "bf16":
             print("[tensorfold] TF_GLM_KV=fp8: the DSA latent cache and the indexer's pooled keys as e4m3 rows with a "
                   "power-of-two scale each (lossy; drafted replies still equal serial ones)", flush=True)
+        from . import qmm as _qmm
         if rank == 0 and quant_code:
-            print("[tensorfold] TF_GLM_DRAFT_QUANT=mse: DFlash2's 4-bit copies (and an EXL3 draft head) with "
-                  "least-squares clipped ranges", flush=True)
+            print(f"[tensorfold] TF_GLM_DRAFT_QUANT={draft_quant()} (gs={_qmm.draft_gs()}): DFlash2 draft weights", flush=True)
+        if rank == 0 and _qmm.PF_W8:
+            print("[tensorfold] TF_GLM_PF_W8=1: BF16-sourced FP8 W8A8 dense prefill weights (3x lower error than W4A8)", flush=True)
         if rank == 0 and self.grid:
             print(f"[tensorfold] prompt chunks and kept prompt states on a {self.grid}-token grid "
                   f"(TF_GLM_PROMPT_GRID)", flush=True)
         if rank == 0 and kda_chunked_on():
-            print("[tensorfold] TF_GLM_KDA_CHUNKED=1: KDA prompt chunks in chunked (WY) form, 32-row sub-chunks "
-                  "(close to the serial kernel, not its bits; decode keeps the serial kernel)", flush=True)
+            from . import kda_chunked as _kc
+            mode = "Tensor-Core 3-stage (TF_GLM_KDA_TC=1)" if _kc.TC else "scalar FP32"
+            print(f"[tensorfold] TF_GLM_KDA_CHUNKED=1: KDA prompt chunks in chunked (WY) form, 32-row sub-chunks "
+                  f"({mode}; decode keeps the serial kernel)", flush=True)
         # rank 0: the role token whose first appearance ends a prompt's system block (a shared-prefix point)
         self.opener = user_opener(model_dir) if self.shared and rank == 0 else None
         if rank == 0 and self.shared:

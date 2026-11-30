@@ -10,15 +10,15 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); T=$ROOT/vince/tools; R=$ROOT/vince/results
 OUT=${OUT:-$HOME/.cache/vince-glm53-check/$(date +%Y%m%d-%H%M%S)}; mkdir -p "$OUT"
-ref=$R/replies-default.json; [[ "${VINCE_MODE:-fast}" == fast ]] || ref=$R/replies-stock.json
+ref=$R/replies-v2.9.json; [[ "${TF_GLM_KDA_TC:-1}" != 0 ]] || ref=$R/replies-default.json; [[ "${VINCE_MODE:-fast}" == fast ]] || ref=$R/replies-stock.json
 "$T/switches.sh" no_reuse=1 >/dev/null; trap '"$T/switches.sh" >/dev/null' EXIT
 cd "$T"
 echo "== same bits vs $(basename "$ref")";      python3 ref_test.py check "$ref" | tail -1
 echo "== concurrent == solo";                   python3 conc_test.py "$ref" | tail -1
 echo "== beside a writer == solo";              python3 mixsame.py "$ref" | tail -1
-echo "== decode, one request (saved v2.7: prose 73.5 / code 98.3 tok/s whole request; v2.1 72.9 / 97.4; v2 70.3 / 94.2)"
+echo "== decode, one request (saved v2.9: prose 76.0 / code 99.5 tok/s whole request; v2.8 74.8 / 99.9; v2.7 73.5 / 98.3)"
 python3 decode_check.py | tail -2
-echo "== prefill (saved at the 2,200 MHz cap: ~3,880 / 3,980 / 4,088 tok/s fast (v2.3; v2.4 4,114 at 32k; v2.2 3,762 / 3,832 / 3,999, with the head at 2,288 MHz 3,813 / 3,899 / 4,052; v2 3,390 / 3,703 / 3,766; v1 3,112 / 3,384 / 3,437), 2,627 / 2,818 / 2,842 exact)"
+echo "== prefill (saved at the 2,200 MHz cap: v2.9 3,979 / 4,100 / 4,182 tok/s; v2.8 3,898 / 4,016 / 4,130; exact 2,627 / 2,818 / 2,842)"
 python3 bench_prefill.py --seed 777 --sizes 8192,16384,32768 --reps 3 --json "$OUT/prefill.json" | tail -4
 if [[ "${1:-}" == full ]]; then
   echo "== quality (saved: think 40/40, recall 19/19, no-think arith 15/60)"

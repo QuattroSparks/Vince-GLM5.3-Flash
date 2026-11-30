@@ -1,0 +1,82 @@
+{
+ "short": {
+  "content": "The sky appears blue because of a phenomenon called Rayleigh scattering. Sunlight contains all colors of the visible spectrum, and as it passes through the atmosphere, shorter wavelengths (blue and violet) are scattered more strongly by gas molecules than longer wavelengths (like red). Our eyes perceive this scattered light as blue, and the sky appears even bluer at midday when sunlight travels through less atmosphere.\n\nThree medical uses of ultrasound:\n\n1. **Obstetric imaging** \u2013 Monitoring fetal development during pregnancy, allowing doctors to check the baby's growth, position, and overall health without using ionizing radiation.\n\n2. **Echocardiography** \u2013 Creating images of the heart to assess its structure and function, such as measuring how well the heart pumps blood or detecting valve problems.\n\n3. **Lithotripsy** \u2013 Using focused, high-intensity ultrasound waves to break up kidney stones and gallstones into smaller fragments that can pass naturally through the urinary tract.",
+  "reasoning": "",
+  "usage": {
+   "prompt_tokens": 27,
+   "completion_tokens": 194,
+   "total_tokens": 221,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "seconds": 2.299679832998663
+ },
+ "doc6k": {
+  "content": "The notes mention three code words:\n\n- **garden-951** \u2014 the code word for section 0\n- **make-311** \u2014 the code word for section 1\n- **and-299** \u2014 the code word for section 2",
+  "reasoning": "",
+  "usage": {
+   "prompt_tokens": 6234,
+   "completion_tokens": 56,
+   "total_tokens": 6290,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "seconds": 2.1371605259992066
+ },
+ "doc20k": {
+  "content": "Looking at the notes in the text:\n\n**Section 3:** Note 6000 states: \"the code word for section 3 is **the-692**.\"\n\n**Section 7:** Note 14000 states: \"the code word for section 7 is **now-103**.\"\n\n**Summary:**\n\nThe text is a long, repetitive stream of common English words (like \"the,\" \"was,\" \"and,\" \"doctor,\" \"mountain,\" \"ultrasound,\" \"kidney,\" \"medicine,\" \"patient,\" \"theory,\" \"garden,\" \"river,\" \"valley,\" \"silver,\" \"orange,\" \"engine,\" \"world,\" \"work,\" \"time,\" \"people,\" \"men,\" \"back,\" \"down,\" \"over,\" \"through,\" \"make,\" \"see,\" \"could,\" \"would,\" \"should,\" \"may,\" \"has,\" \"had,\" \"been,\" \"were,\" \"which,\" \"their,\" \"there,\" \"these",
+  "reasoning": "",
+  "usage": {
+   "prompt_tokens": 21891,
+   "completion_tokens": 200,
+   "total_tokens": 22091,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "seconds": 7.339385118000791
+ },
+ "doc33k": {
+  "content": "back-793, not-884, make-596, be-721, mountain-360, than-416, over-591, you-660, new-704, been-486, at-124, much-473, it-439, so-415, of-133, will-980, it-984",
+  "reasoning": "",
+  "usage": {
+   "prompt_tokens": 36618,
+   "completion_tokens": 82,
+   "total_tokens": 36700,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "seconds": 9.698244052997325
+ },
+ "think": {
+  "content": "",
+  "reasoning": "The user wants a Python function that returns the n-th prime number, with a short docstring. They also asked me to \"think it through first,\" so I should reason about the approach before writing the code.\n\nLet me think about the requirements:\n1. Input: n (an integer, presumably 1-indexed, so prime(1) = 2, prime(2) = 3, prime(3) = 5, etc.)\n2. Output: the n-th prime number.\n\nApproaches to consider:\n\n**Approach 1: Trial division with a counter**\n- Start counting primes from 2 upward, testing each candidate for primality by trial division up to sqrt(candidate).\n- Keep a counter; when the counter reaches n, return the current prime.\n- Simple, correct, works for reasonably large n. Time complexity: roughly O(n * sqrt(p_n) / ln(p_n)) if we only test odd candidates and divide by odd divisors \u2014 actually more precisely, testing each candidate k by dividing by primes up to sqrt(k) costs about \u03c0(sqrt(k)) divisions if we divide by primes only, or sqrt(k)/2 divisions if we divide by all odds. For the n-th prime p_n \u2248 n ln n, total work is roughly sum over candidates up to p_n of sqrt(k) \u2248 p_n^{3/2} / something... Actually the total cost is dominated by the last few candidates: about p_n * sqrt(p_n) / ln(p_n) if dividing by primes, or p_n * sqrt(p_n)",
+  "usage": {
+   "prompt_tokens": 35,
+   "completion_tokens": 320,
+   "total_tokens": 355,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 320
+   }
+  },
+  "seconds": 3.328934252000181
+ }
+}

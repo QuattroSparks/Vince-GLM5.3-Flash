@@ -395,11 +395,11 @@ def verify_kind(value: str | None = None) -> str:
     return value
 
 
-def forward_streams(verify, segments: Sequence[Segment]) -> Verified:
+def forward_streams(verify, segments: Sequence[Segment], *, raw_taps: bool = False) -> Verified:
     """The seam: every segment's logits (and taps) of one round, by ``verify`` (``verify.SerialVerify`` or
     ``verify.BatchedVerify``, the same two calls)."""
 
-    return verify.forward(segments)
+    return verify.forward(segments, raw_taps=raw_taps)
 
 
 def sample_streams(w, parts: Sequence[tuple]) -> list[list[int]]:
@@ -2366,7 +2366,7 @@ class MultiDecoder:
                 verify = self.solo_verify
         if prof is not None:
             prof.gpu_start()
-        v = forward_streams(verify, segments)
+        v = forward_streams(verify, segments, raw_taps=True)
         if prof is not None:
             prof.gpu_stop()
             prof.mark("verify")
@@ -2394,7 +2394,8 @@ class MultiDecoder:
         if prof is not None:
             prof.mark("commit")
         if self.drafts is not None:
-            items = [(self._ctx(l), v.taps[k][:keep]) for k, (l, keep) in enumerate(zip(lanes, keeps)) if l.dflash]
+            items = [(self._ctx(l), tuple(t[:keep] for t in v.taps[k]) if isinstance(v.taps[k], tuple) else v.taps[k][:keep])
+                     for k, (l, keep) in enumerate(zip(lanes, keeps)) if l.dflash]
             if items:
                 self.drafts.commit(items)
         if prof is not None:

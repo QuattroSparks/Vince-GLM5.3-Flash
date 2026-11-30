@@ -183,9 +183,9 @@ def prefill_pieces(e, pieces: Sequence[Piece]) -> list[torch.Tensor | None]:
         if p.drafter is not None:
             skip = tap_skip(p.drafter, p.rows)
             if skip:
-                p.drafter.add_taps(torch.cat([t[p.lo + skip:p.lo + p.rows] for t in b.taps], dim=1), skip=skip)
+                p.drafter.add_taps(tuple(t[p.lo + skip:p.lo + p.rows] for t in b.taps), skip=skip)
             else:
-                p.drafter.add_taps(torch.cat([t[p.lo:p.lo + p.rows] for t in b.taps], dim=1))
+                p.drafter.add_taps(tuple(t[p.lo:p.lo + p.rows] for t in b.taps))
     for p in pieces:
         commit(w, p.st, b, p.rows, p.rows)
     return heads
@@ -213,9 +213,9 @@ def prefill_piece_steps(e, pieces: Sequence[Piece]):
         if p.drafter is not None:
             skip = tap_skip(p.drafter, p.rows)
             if skip:
-                p.drafter.add_taps(torch.cat([t[p.lo + skip:p.lo + p.rows] for t in b.taps], dim=1), skip=skip)
+                p.drafter.add_taps(tuple(t[p.lo + skip:p.lo + p.rows] for t in b.taps), skip=skip)
             else:
-                p.drafter.add_taps(torch.cat([t[p.lo:p.lo + p.rows] for t in b.taps], dim=1))
+                p.drafter.add_taps(tuple(t[p.lo:p.lo + p.rows] for t in b.taps))
     for p in pieces:
         commit(w, p.st, b, p.rows, p.rows)
     return heads

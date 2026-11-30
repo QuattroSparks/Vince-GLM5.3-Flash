@@ -175,12 +175,40 @@ def chain_reference(p, b_off, a, g, conv_state, conv_w, state_in, a_log, dt_bias
 # -- the CUDA kernel --------------------------------------------------------------------------------------------
 # TF_GLM_PF_KDA_VSPLIT=1 (prefill work): two blocks a head, each half the state's value rows (the same bits)
 VSPLIT = 2 if __import__("os").environ.get("TF_GLM_PF_KDA_VSPLIT", "0").strip() == "1" else 1
+# TF_GLM_KDA_TC=1: 3-stage Tensor-Core chunked KDA (TF32 L/M + FP16 mma.m16n8k16 with FP32 state S; ~2x faster on GB10)
+TC = (__import__("os").environ.get("TF_GLM_KDA_TC", "0").strip() or "0") == "1"
+_tc_bufs: dict = {}
+
+
+def _tc_scratch(nsub: int, rows: int, heads: int, device):
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = (heads, device)
+    cur = _tc_bufs.get(key)
+    if cur is None or cur[0] < nsub or cur[1] < rows:
+        ns = max(nsub, cur[0] if cur is not None else 0)
+        nr = max(rows, cur[1] if cur is not None else 0)
+        W  = torch.empty((heads, ns, CHUNK, DK), dtype=torch.float16, device=device)
+        U  = torch.empty((heads, ns, CHUNK, DV), dtype=torch.float16, device=device)
+        Qe = torch.empty((heads, ns, CHUNK, DK), dtype=torch.float16, device=device)
+        Ke = torch.empty((heads, ns, CHUNK, DK), dtype=torch.float16, device=device)
+        M  = torch.empty((heads, ns, CHUNK, CHUNK), dtype=torch.float16, device=device)
+        E  = torch.empty((heads, ns, DK), dtype=torch.float32, device=device)
+        Us = torch.empty((heads, ns), dtype=torch.float32, device=device)
+        ob = torch.empty((nr, heads * DV), dtype=torch.bfloat16, device=device)
+        cur = (ns, nr, W, U, Qe, Ke, M, E, Us, ob)
+        _tc_bufs[key] = cur
+    return cur[2:]
+
+
 @lru_cache(maxsize=1)
 def _ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_glm_kda_chunk_pf1", sources=[str(here / "kda_chunk.cpp"), str(here / "kda_chunk.cu")],
+    return load(name="tensorfold_glm_kda_chunk_pf1",
+                sources=[str(here / "kda_chunk.cpp"), str(here / "kda_chunk.cu"), str(here / "kda_chunk_tc.cu")],
                 extra_cuda_cflags=["-O3", "--fmad=false"], verbose=False)
 
 
@@ -193,6 +221,13 @@ def chain(p: torch.Tensor, b_off: int, a: torch.Tensor, g: torch.Tensor, conv_st
     [H, 128, 128]; ``pos`` is the first row's absolute position. Writes out[:rows] (bf16 [rows, H * 128])."""
 
     rows = int(rows)
+    off = int(pos) % CHUNK
+    if TC:
+        nsub = (rows + off + CHUNK - 1) // CHUNK
+        W, U, Qe, Ke, M, E, Us, ob = _tc_scratch(nsub, rows, a_log.numel(), p.device)
+        _ext().chain_tc(p, p.stride(0), int(b_off), a, a.stride(0), g, g.stride(0), conv_state, conv_w, state_in, a_log,
+                        dt_bias, norm_w, float(eps), float(lower), rows, off, out, state_out, W, U, Qe, Ke, M, E, Us, ob)
+        return out[:rows]
     _ext().chain(p, p.stride(0), int(b_off), a, a.stride(0), g, g.stride(0), conv_state, conv_w, state_in, a_log,
-                 dt_bias, norm_w, float(eps), float(lower), rows, int(pos) % CHUNK, out, state_out, VSPLIT)
+                 dt_bias, norm_w, float(eps), float(lower), rows, off, out, state_out, VSPLIT)
     return out[:rows]

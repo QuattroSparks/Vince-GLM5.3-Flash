@@ -12,7 +12,7 @@
 #                   every greedy reply
 #                   bit-identical to Mia's stock build
 #   stock           Mia's image and settings, unchanged
-VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v2.8}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
+VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v2.9}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
 ENGINE=python                         # Mia's TensorFold v0.6.0 Python engine: the engine vince/overlay modifies
 case "${VINCE_MODE:-fast}" in
   fast|exact)
@@ -77,6 +77,14 @@ case "${VINCE_MODE:-fast}" in
       FILL_BUDGET_MS="${FILL_BUDGET_MS:-100}"   # a few layers (~100 ms) at a time between the reply's rounds, not in
                                            #   1,024-row chunks 200 ms at a time (32k prompt: 2,238 -> 2,832 tok/s
                                            #   while the reply being written keeps 19 tok/s instead of 11)
+      # v2.9 (2026-11-30): prefill + decode kernel upgrades (EXL3p 0078 prompt kernels, single-pass CUDA
+      # quantize_rows, vectorized rot_rows & kda float4 state, zero-copy DFlash2 taps, fused RoCE gather_hc_post +
+      # gather_sum_bf16) and 3-stage Tensor-Core chunked KDA.
+      # Set TF_GLM_KDA_TC=0 for bit-exact v2.8 replies.
+      export TF_GLM_KDA_TC="${TF_GLM_KDA_TC:-1}"
+      # Opt-in (OFF by default): TF_GLM_PF_W8=1 uses BF16-sourced FP8 W8A8 dense prefill weights (+4-6% prefill,
+      # ~2.5 GiB more VRAM/rank; off by default so prefill & decode share identical Q4 dense weights).
+      export TF_GLM_PF_W8="${TF_GLM_PF_W8:-0}"
       # exact mode keeps v1's settings: the same-bits prefill switches are not re-verified there yet (PART16 and ZC
       # only act on bf16 partials)
     fi
