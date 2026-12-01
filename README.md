@@ -145,6 +145,17 @@ token.
   is her build on this cluster with this recipe's tool, so that all the columns share one yardstick; the two tools
   were not reconciled here.
 
+**v2.9 measured with sparkDash** (2026-12-01, cold prompts at 8k, 16k, 32k and 64k tokens, 2,200 MHz GPU clock cap):
+
+![v2.9 sparkDash prefill at 8k, 16k, 32k and 64k tokens](docs/img/v2.9-sparkdash-prefill.png)
+
+| Prompt | Tokens | First token | sparkDash prefill, tok/s |
+|---|---:|---:|---:|
+| 8k | 8,214 | 2.03 s | **4,313.2** |
+| 16k | 16,411 | 3.96 s | **4,288.6** |
+| 32k | 32,792 | 7.79 s | **4,278.6** |
+| 64k | 65,560 | 15.59 s | **4,241.7** |
+
 **v2.4 measured with sparkDash 2.70.0** (Mia's AI Lab's dashboard, the tool behind her tables; 2026-11-11, cold
 prompts, no cached tokens, 3 samples a size and 2 at 64k, [`sparkdash-v2.4-prefill.json`](vince/results/sparkdash-v2.4-prefill.json)):
 
@@ -235,6 +246,16 @@ round counts are the same in every column. On sparkDash's prompts at two request
 in all (`decode-v2.1-both-yardsticks.json`). Mia's published four-Spark table reads 95.2 prose / 138.6 code at one
 request and 133.2 / 185.1 at two; on her protocol this cluster's v1 build read 87.2 / 148.5 at one
 (`decode-v1-live-both-yardsticks.json`), so at one request prose is below her table here, with or without this recipe.
+
+**v2.9 on sparkDash's decode bench** (2026-12-01, Prose, 400 tokens a stream, temperature 0.7, thinking on, 1 / 4 / 8 concurrent streams):
+
+![v2.9 sparkDash decode, prose at 1, 4 and 8 streams](docs/img/v2.9-sparkdash-decode-prose.png)
+
+| Load | TTFT | Aggregate tok/s | Per-stream tok/s |
+|---|---:|---:|---:|
+| ×1 | 105 ms | **90.6** | 90.6 |
+| ×4 | 188 ms | **173.9** | 45.5 |
+| ×8 | 233 ms | **222.8** | 29.0 |
 
 **v2.4 on sparkDash's decode bench** (2026-11-11, 400 tokens a stream, temperature 0.7, one run,
 [`sparkdash-v2.4-decode.json`](vince/results/sparkdash-v2.4-decode.json)):

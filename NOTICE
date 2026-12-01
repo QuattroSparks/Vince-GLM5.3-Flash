@@ -174,7 +174,7 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 
   Added: start-vince.sh, stop-vince.sh, .gitignore, .env (two of the project's own settings switched on) and the
   folder vince/ (modes.sh, local.sh.example, build-image.sh, check.sh, CREDITS.md, tools/, results/, overlay/ and the
-  diff glm53-vince-v2.9.patch); docs/img/v2.4-sparkdash-*.png (three screenshots of this fork's measurements).
+  diff glm53-vince-v2.9.patch); docs/img/v2.4-sparkdash-*.png and docs/img/v2.9-sparkdash-*.png (screenshots of this fork's measurements).
   Changed: README.md is this fork's (the project's README is kept as README-Mia.md); CHANGELOG.md has this fork's
   entries on top; this section of NOTICE. start.sh: the COPY_MAX check allows up to TF_GLM_MAX_ROWS - 1 (was 15).
   scripts/config.sh: TF_GLM_WIDE_GRAPHS reads WIDE_GRAPHS when it is set. .github/: the issue and pull-request
