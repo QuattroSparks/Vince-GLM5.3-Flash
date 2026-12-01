@@ -717,8 +717,9 @@ This recipe is a small layer on other people's work, and it exists because they 
   options `TF_GLM_PREFILL_ROWS`, `TF_GLM_PROMPT_PARTIALS` and `TF_GLM_MSA` that fast mode switches on.
 - **[TensorFold](https://github.com/ashhart/TensorFold)** by Ash Hart and the TensorFold contributors: the engine,
   and the FP8 prompt kernels two of the new switches call.
-- **[b12x](https://github.com/local-inference-lab/b12x)** by local-inference-lab: the RoCEnante proxy and protocol.
-  The ring exchange is a modified copy of its proxy.
+- **[b12x](https://github.com/local-inference-lab/b12x)** by Luke Alonso and local-inference-lab: the RoCEnante
+  proxy and protocol. The ring exchange is a modified copy of its proxy, and v2.9's fused RoCE decode gathers build on
+  TensorFold's CUDA implementation of the same protocol.
 - **Christopher Owen**, [dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking): the big-core
   idea behind `TF_GLM_DEC_CPUS`, the ring relay design, and the direct-stage idea that was tried and left off.
 - **Andy Shu**, [dsgb10](https://github.com/blaesus/dsgb10) (named dsgx10 when it was read), and **Pico (Patrick Moorhead)**,
@@ -728,9 +729,14 @@ This recipe is a small layer on other people's work, and it exists because they 
 - **TensorFold 1.2.6** again for v2.4: the 32-row window width (#2257), the malformed tool-call rule (#2801 /
   #2831, reported there by **@devopsfortunato**) and the heat bands, designed from **@Bizuayeu**'s GLM measurements
   on three Sparks. The Python here is written for this engine; no upstream code is copied.
+- **Mia's AI Lab** again for v2.9 ([GLM-5.3-Flash-DGX-Sparks-1104](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104)
+  patch `0078` `exl3p`, whose K12 loop follows **Aevonix's** `patches/aevonix/0073`), and the
+  **[flash-linear-attention](https://github.com/fla-org/flash-linear-attention)** authors (the chunked WY KDA
+  algorithm behind v2.9's 3-stage Tensor-Core KDA kernel).
 - **Z.ai** (GLM-5.3-Flash), **turboderp** (EXL3 and exllamav3), **IncoAI** and **Z Lab** (the DFlash2 drafter and its
   architecture).
 
 The full table, with where each piece is used here, its source and its licence, and the list of what is new in this
 fork, is in [`vince/CREDITS.md`](vince/CREDITS.md). The engineering was done with
-[Claude Code](https://claude.com/claude-code) (Anthropic) under Vince's direction.
+[Claude Code](https://claude.com/claude-code) (Anthropic) for v1-v2.8 and Google Antigravity for v2.9, under Vince's
+direction.

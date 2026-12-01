@@ -256,15 +256,19 @@ The start, prompts that arrive while the server is busy, the heat band beside a 
   (two keys) and engine.py (one log line): this fork's own changes to TensorFold's and the project's files.
 
 Prefill and decode kernel upgrades and 3-stage Tensor-Core chunked KDA (v2.9, 2026-11-30)
-  vince/overlay/tensorfold/families/glm5_next/cuda/exl3.cu adapts Mia's AI Lab's 0078 exl3p prompt kernel
-  improvements (Apache-2.0) and adds vectorized rot_rows. vince/overlay/tensorfold/cuda/kernels/qmm_prefill8.cu,
-  qmm.cpp, qmm.cu and qmm.py add single-pass CUDA qmm_quantize_rows matching Triton's exact reduction tree.
-  vince/overlay/tensorfold/cuda/roce.cu, roce.cpp and roce.py add fused gather_hc_post and gather_sum_bf16 kernels
-  (following b12x's one-shot RoCE protocol). vince/overlay/tensorfold/families/glm5_next/cuda/kda.cu vectorizes state
-  loads/stores; kda_chunk_tc.cu (new file) adds 3-stage all-48-SM Tensor-Core chunked KDA (TF_GLM_KDA_TC=1);
-  qmm.py, weights.py, l2pf.py, verify.py, forward.py, decode.py, dflash2.py, dflash2_multi.py, multi.py,
-  multi_prefill.py, hcsplit.py, kda_chunk.cpp, kda_chunked.py and engine.py wire zero-copy DFlash2 tap passing,
-  opt-in BF16-sourced W8A8 dense prefill (TF_GLM_PF_W8=1, off by default), and opt-in drafter quantization switches.
+  vince/overlay/tensorfold/families/glm5_next/cuda/exl3.cu adapts Mia's AI Lab's GLM-5.3-Flash-DGX-Sparks-1104 patch
+  0078 (exl3p prompt kernel improvements, Apache-2.0; whose K12 loop follows patches/aevonix/0073 in Aevonix's
+  GLM-5.3-Flash-EXL3-4x-RTX-PRO-6000-TensorFold) on top of TensorFold's EXL3 kernels, and adds vectorized rot_rows.
+  vince/overlay/tensorfold/cuda/kernels/qmm_prefill8.cu, qmm.cpp, qmm.cu and qmm.py add single-pass CUDA
+  qmm_quantize_rows matching TensorFold's Triton reduction tree. vince/overlay/tensorfold/cuda/roce.cu, roce.cpp and
+  roce.py add fused gather_hc_post and gather_sum_bf16 kernels (inside TensorFold's CUDA reimplementation of b12x's
+  RoCEnante one-shot RoCE protocol by Luke Alonso and local-inference-lab, with Mia's AI Lab's four-Spark ring relay).
+  vince/overlay/tensorfold/families/glm5_next/cuda/kda.cu vectorizes state loads/stores; kda_chunk_tc.cu (new file)
+  adds 3-stage all-48-SM Tensor-Core chunked KDA (TF_GLM_KDA_TC=1), implementing the chunked WY KDA recurrence
+  (algorithm by the flash-linear-attention authors, MIT). qmm.py, weights.py, l2pf.py, verify.py, forward.py,
+  decode.py, dflash2.py, dflash2_multi.py, multi.py, multi_prefill.py, hcsplit.py, kda_chunk.cpp, kda_chunked.py and
+  engine.py wire zero-copy DFlash2 tap passing, opt-in BF16-sourced W8A8 dense prefill (TF_GLM_PF_W8=1, off by
+  default), and opt-in drafter quantization switches.
 
 A note on the DFlash2 drafter's licence
   The project's NOTICE above records CC BY-NC-ND 4.0 for incoai/GLM-5.3-Flash-DFlash2. Its model card read on

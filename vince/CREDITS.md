@@ -80,7 +80,7 @@ shaped, so none of it stands without the rows above.
 - The measurements, checks and tools in `vince/tools` and `vince/results`, and `start-vince.sh`.
 
 The engineering (code, measurements, documentation) was done with [Claude Code](https://claude.com/claude-code)
-(Anthropic) under Vince's direction.
+(Anthropic) for v1-v2.8 and Google Antigravity for v2.9, under Vince's direction.
 
 ## v2.4 (2026-11-11)
 
@@ -127,6 +127,31 @@ The engineering (code, measurements, documentation) was done with [Claude Code](
 - The decode diagnostics count polls in **b12x's** RoCEnante all-gather as TensorFold reimplements it, with Mia's
   ring relay; that counter was a private build and is not in the image.
 
+## v2.9 (2026-11-30)
+
+- **`exl3.cu` prompt kernels (`exl3p`) and vectorized `rot_rows`**: the prompt kernel improvements (`NBA` 1..8, 4-stage
+  pipeline, double-buffered `A` fragments, `PromptTLoads`, `mcg2_p`, `decode_a8`, `fwht128f`) are adapted from **Mia's
+  AI Lab's** [GLM-5.3-Flash-DGX-Sparks-1104](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104) patch `0078`
+  (`exl3p`, Apache-2.0), whose K12 loop follows `patches/aevonix/0073` in **Aevonix's**
+  `GLM-5.3-Flash-EXL3-4x-RTX-PRO-6000-TensorFold`, on top of **TensorFold's** EXL3 kernels (**Ash Hart** and
+  contributors, including **@justincasey** and **Jay Leaton**). `rot_rows_vec_kernel` is this fork's own.
+- **Single-pass CUDA FP8 activation quantization (`qmm_prefill8.cu`, `qmm.cpp`, `qmm.cu`, `qmm.py`, `hcsplit.py`)**:
+  this fork's CUDA `qmm_quantize_rows` kernel replacing **TensorFold's** Triton `quantize_rows` while reproducing its
+  exact top-down reduction tree bit-for-bit.
+- **Fused RoCE decode gathers (`roce.cu`, `roce.cpp`, `roce.py`, `forward.py`, `dflash2.py`)**: `gather_hc_post_kernel`
+  and `gather_sum_bf16_kernel` are this fork's fused kernels built inside **TensorFold's** CUDA reimplementation of
+  **b12x's** (**Luke Alonso** and **local-inference-lab**) RoCEnante one-shot RDMA protocol and **Mia's AI Lab's**
+  four-Spark ring relay.
+- **3-stage Tensor-Core chunked KDA (`kda_chunk_tc.cu`, `kda_chunk.cpp`, `kda_chunked.py`) and vectorized `kda.cu`**:
+  this fork's all-48-SM CUDA implementation (`TF_GLM_KDA_TC=1`) of the chunked WY KDA recurrence (algorithm by the
+  **flash-linear-attention** authors, MIT; chunked integration into TensorFold by **Mia's AI Lab** in patches 0012,
+  0014 and 0039).
+- **Zero-copy DFlash2 tap passing, opt-in `TF_GLM_PF_W8=1` (off by default) and opt-in drafter quantization switches**
+  (`decode.py`, `dflash2.py`, `dflash2_multi.py`, `multi.py`, `multi_prefill.py`, `verify.py`, `weights.py`, `qmm.py`,
+  `l2pf.py`, `engine.py`): this fork's changes to **TensorFold's** GLM files. `TF_GLM_DRAFT_QUANT=mse` stays default
+  (**TensorFold's** switch).
+- **sparkDash figures (`docs/img/v2.9-sparkdash-*.png`)**: measured with **Mia's AI Lab's** sparkDash.
+
 ## Optional speech-to-text (v2.4)
 
 - `vince/extras/parakeet/`: **NVIDIA's** Parakeet TDT 0.6B v3 (CC BY 4.0) served through **Hugging Face
@@ -168,7 +193,7 @@ If this recipe saves you time, the thanks belong to them first.
   contributors' changes under Apache-2.0. `vince/glm53-vince-v2.9.patch` shows every change this fork made to them.
 - b12x, christopherowen/dgx-spark-networking: Apache-2.0 (code adapted, as listed above). dsgx10, pico-dgx-ds4: MIT
   (ideas only, no code).
-- Every licence in the table was read again at its source on 2026-11-12 (the repositories' licence files and the
+- Every licence in the table was read again at its source on 2026-11-12 (and v2.9's additions checked on 2026-12-01) (the repositories' licence files and the
   model cards on Hugging Face).
 - The model files are downloaded from Hugging Face by Mia's `scripts/prepare.sh` and are not part of this repository;
   each has its own licence (table above, `README-Mia.md` "License").
