@@ -1,6 +1,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
 
+void pf_xchg_set_flush_cuda(int64_t);
 void pf_xchg_cuda(const at::Tensor&, int64_t, at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                   int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
@@ -21,4 +22,5 @@ void exchange(const at::Tensor& in, int64_t in_stride, at::Tensor out, int64_t o
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("exchange", &exchange, "RoCE ring exchange (all-to-all), b12x's RoCEnante protocol in exchange mode");
+    m.def("set_flush", &pf_xchg_set_flush_cuda, "Pushbuffer flush mode (0=off, 1=stage, 2=stage+wait+copy)");
 }

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import torch
 
-from tensorfold.cuda.roce import MAX_HCAS, SLOT_ALIGN, _hcas, _ipv4_gid, plan_routes, spin_limit
+from tensorfold.cuda.roce import HostNumaRegion, MAX_HCAS, SLOT_ALIGN, _hcas, _ipv4_gid, plan_routes, spin_limit
 
 ENABLED = os.environ.get("TF_GLM_PF_XCHG", "0").strip() == "1"
 PART = None               # TF_GLM_PF_XCHG_PART=1: a third exchange for the halves' partials (their fills write its send slots)
@@ -55,7 +55,7 @@ _SOURCE = Path(__file__).with_name("pf_xchg_proxy.c")
 _LOCK = threading.Lock()
 THREADS = 512
 MAX_GRID = int(os.environ.get("TF_GLM_PF_XCHG_GRID", "32") or 32)
-ABI = 1007
+ABI = 1008
 
 
 def _cache_dir() -> Path:
@@ -74,7 +74,7 @@ def proxy_library() -> ctypes.CDLL:
                 raise RuntimeError("the RoCE exchange needs a C compiler and libibverbs headers")
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f".{target.name}.{os.getpid()}")
-            cmd = [cc, "-O2", "-std=gnu11", "-shared", "-fPIC", "-o", str(tmp), str(_SOURCE), "-libverbs", "-lpthread"]
+            cmd = [cc, "-O3", "-std=gnu11", "-shared", "-fPIC", "-o", str(tmp), str(_SOURCE), "-libverbs", "-lpthread"]
             done = subprocess.run(cmd, capture_output=True, text=True)
             if done.returncode != 0:
                 raise RuntimeError("building the RoCE exchange proxy failed: " + " ".join(cmd) + "\n" + done.stderr)
@@ -103,7 +103,7 @@ def _ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_glm_pf_xchg_v5", sources=[str(here / "pf_xchg.cpp"), str(here / "pf_xchg.cu")],
+    return load(name="tensorfold_glm_pf_xchg_v7", sources=[str(here / "pf_xchg.cpp"), str(here / "pf_xchg.cu")],
                 extra_cuda_cflags=["-O3"], verbose=False)
 
 
@@ -136,10 +136,10 @@ class RoceExchange:
         self._gpu = None
         self.zc_bad = torch.zeros(1, dtype=torch.int64, device="cuda")     # TF_GLM_PF_ZC=2: mismatched elements
         self.zc_ops = 0
-        self.region = torch.zeros(total, dtype=torch.uint8, pin_memory=True)
+        self.region = HostNumaRegion(total)
         base = self.region.data_ptr()
         self.recv, self.flag, self.send, self.ctrl = base + recv_off, base + flag_off, base + send_off, base + ctrl_off
-        self.ctrl_words = self.region[ctrl_off:ctrl_off + 28].view(torch.int32).numpy()
+        self.ctrl_words = self.region.int32_view(ctrl_off, 8)
         self.counters = torch.zeros(4, dtype=torch.int32, device="cuda")     # epoch, stage, copy, poison
         self.hcas = _hcas(world)
         fixed = os.environ.get("TF_ROCE_GID_INDEX") or os.environ.get("NCCL_IB_GID_INDEX")
@@ -273,7 +273,7 @@ class RoceExchange:
 
         if not self.fits(block_bytes) or self.open:
             raise ValueError("RoCE exchange (send view): block size, or an exchange open")
-        lo = self.send_off + ((self.ops + 1) & 1) * self.send_slot_bytes
+        lo = self.send_off + ((self.ops + 1) % self.slots) * self.send_slot_bytes
         return self.gpu()[lo:lo + self.world * block_bytes].view(torch.bfloat16)
 
     def exchange_open(self, src: torch.Tensor | None, src_stride: int, block_bytes: int,
@@ -286,7 +286,7 @@ class RoceExchange:
         if not self.fits(block_bytes) or src_stride % 16 or self.open:
             raise ValueError("RoCE exchange (open): block size, stride, or one already open")
         packs = block_bytes // 16
-        slot = (self.ops + 1) & 1                   # the device epoch is the ops done (every op advanced it)
+        slot = (self.ops + 1) % self.slots                   # the device epoch is the ops done (every op advanced it)
         if staged:                                  # ``send_view``'s blocks: the stage launch only rings the doorbell
             src, src_stride = self.counters, -32
         for k in (1, 2):
@@ -330,10 +330,13 @@ class RoceExchange:
         if self.ctrl_words[2] != 0 or (self.ctx and self.lib.roce_failed(self.ctx)):
             why = self.lib.roce_error(self.ctx).decode(errors="replace") if self.ctx else ""
             raise RuntimeError(f"RoCE exchange failed (sequence {int(self.ctrl_words[2])}, peer {int(self.ctrl_words[3])},"
-                               f" stripe {int(self.ctrl_words[6])}){': ' + why if why else ''}")
+                               f" stripe {int(self.ctrl_words[7])}){': ' + why if why else ''}")
 
     def close(self) -> None:
         if getattr(self, "ctx", None):
             self.lib.roce_stop(self.ctx)
             self.lib.roce_destroy(self.ctx)
             self.ctx = None
+        if getattr(self, "region", None) is not None:
+            self.region.close()
+            self.region = None

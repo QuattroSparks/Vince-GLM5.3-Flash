@@ -152,6 +152,38 @@ The engineering (code, measurements, documentation) was done with [Claude Code](
   (**TensorFold's** switch).
 - **sparkDash figures (`docs/img/v2.9-sparkdash-*.png`)**: measured with **Mia's AI Lab's** sparkDash.
 
+## What is new in v3.0 (2026-12-07)
+
+All v3.0 additions stand on the foundation above (**Mia's AI Lab**, **Ash Hart / TensorFold**, **b12x RoCEnante**,
+**Christopher Owen**, **Pico**, **Andy Shu**, **Jay Leaton**, **Lukasz Raczylo**, **Robert Wojciechowski**, **Aevonix**,
+**flash-linear-attention**, **turboderp**, **IncoAI / Z Lab**, **Z.ai**):
+
+- **Blackwell cuBLASLt split-N FP8 dense prefill (`qmm_prefill8.cu`, `qmm.cpp`, `cuda/kernels/qmm.py`,
+  `glm5_next/cuda/qmm.py`, `forward.py`, `hcsplit.py`, `TF_GLM_PF_W8=1`, `TF_GLM_PF_CUBLAS_FP8=1`)**: this fork's
+  single-pass row-major FP8 quantizer (`qmm_quantize_rows_rm_cuda`) + `torch._scaled_mm` with automatic `N <= 4096`
+  strided column splitting to avoid Blackwell SM121's 3x cuBLASLt cliff above `N=4096`.
+- **MoE own-row Hadamard FP8 broadcast (`cuda/kernels/qmm.py`, `weights.py`, `exl3_mm.py`, `hcsplit.py`,
+  `microbatch.py`, `forward.py`, `TF_GLM_PF_MQ=1`)**: this fork's pre-rotation of `shared_experts.gu` by
+  `(W / suh) @ block_diag(H_128)` + `perm16` and own-row FP8 broadcast (-50% MoE RoCE wire bytes).
+- **Race-free EXL3 FP8 prompt kernels (`exl3.cu`, `exl3.cpp`, `exl3_mm.py`, `TF_GLM_EXL3_PF_FP8=2`)**: fixed a
+  shared-memory `cp.async` pipeline hazard in `prompt_mainloop_fp8` / `prompt_mainloop_fp8_rs` built on top of
+  **TensorFold** / **Mia's `0078` `exl3p`** / **Aevonix** / **turboderp's** EXL3 kernels, preserving 15/15 bit-exact
+  determinism.
+- **3-slot cut-through RoCE ring & pushbuffer flush (`pf_xchg_proxy.c` ABI 1008, `pf_xchg.cu`, `pf_xchg.py`,
+  `roce_proxy.c` ABI 7, `roce.cu`, `roce.cpp`, `roce.py`, `dec_tune.py`)**: built on **b12x's** RoCEnante proxy,
+  **Mia's** four-Spark ring relay, and design patterns from **Christopher Owen's** `dgx-spark-networking` and
+  **Pico's** `pico-dgx-ds4` (single-block L2-epoch PCIe flag polling, 3-slot cut-through ring, BF16-wire decode RoCE,
+  proxy core pinning on cores 17–19).
+- **PDL CUDA kernels (`hc.cu`, `hc.cpp`, `glue.py`, `qmm.cu`, `qmm_frag.cuh`, `kda.cu`, `kda.py`, `exl3.cu`,
+  `TF_GLM_PDL=1`)**: 7 Programmatic Dependent Launch kernels following **Christopher Owen's** PDL pattern and audited
+  with `pdl_early_loads.py`.
+- **Decode & interactive tuning (`l2pf.py`, `dflash2.py`, `dflash2_multi.py`, `multi.py`, `pf_switches.py`,
+  `vince/modes.sh`)**: `TF_GLM_L2PF_MB=16` + DFlash2 `DraftPrefetch`, **Jay Leaton's** `nc4` EXL3 trellis prefetch
+  (`TF_GLM_EXL3_LOADS=nc4`), **Lukasz Raczylo's** decode CTA launch order (`TF_GLM_EXL3_DEC_ORDER=2`), `TF_GLM_KVB=fp8`,
+  `DRAFT_POLICY=fnc7:0.25`, `STREAM_SMOOTH=0`, `TF_GLM_PROMPT_MICROBATCH_MIN_ROWS=2048`, `TF_GLM_PF_SPLIT_MIN=256`.
+- **sparkDash figures (`docs/img/v3.0-sparkdash-*.png`) & runbook (`docs/agent-setup.md`)**: measured with
+  **Mia's AI Lab's** sparkDash.
+
 ## Optional speech-to-text (v2.4)
 
 - `vince/extras/parakeet/`: **NVIDIA's** Parakeet TDT 0.6B v3 (CC BY 4.0) served through **Hugging Face
@@ -190,10 +222,10 @@ If this recipe saves you time, the thanks belong to them first.
   notices and adds a section stating what this fork changed (Apache-2.0, section 4).
 - The files in `vince/overlay` are modified TensorFold v0.6.0 files as Mia's 106 patches leave them, so they stay
   under TensorFold's licences (Apache-2.0, and its MIT notice for code written before v0.6.0), with Mia's and her
-  contributors' changes under Apache-2.0. `vince/glm53-vince-v2.9.patch` shows every change this fork made to them.
+  contributors' changes under Apache-2.0. `vince/glm53-vince-v3.0.patch` shows every change this fork made to them.
 - b12x, christopherowen/dgx-spark-networking: Apache-2.0 (code adapted, as listed above). dsgx10, pico-dgx-ds4: MIT
   (ideas only, no code).
-- Every licence in the table was read again at its source on 2026-11-12 (and v2.9's additions checked on 2026-12-01) (the repositories' licence files and the
+- Every licence in the table was read again at its source on 2026-11-12 (v2.9 checked 2026-12-01; v3.0 checked 2026-12-07) (the repositories' licence files and the
   model cards on Hugging Face).
 - The model files are downloaded from Hugging Face by Mia's `scripts/prepare.sh` and are not part of this repository;
   each has its own licence (table above, `README-Mia.md` "License").

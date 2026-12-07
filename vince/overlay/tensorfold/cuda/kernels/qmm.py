@@ -16,7 +16,7 @@ def _ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_qmm_v4", sources=[str(here / "qmm.cpp"), str(here / "qmm.cu"),
+    return load(name="tensorfold_qmm_v6", sources=[str(here / "qmm.cpp"), str(here / "qmm.cu"),
                                                    str(here / "qmm_prefill.cu"), str(here / "qmm_prefill8.cu")],
                 extra_cuda_cflags=["-O3"], verbose=False)
 
@@ -304,4 +304,99 @@ def prefill_matmul8w(xq: tuple[torch.Tensor, torch.Tensor], w8: torch.Tensor, sc
     if out is None:
         out = torch.empty((x8.shape[0], n), dtype=torch.float32 if f32 else torch.bfloat16, device=x8.device)
     _ext().qmm_prefill8w(x8, a, w8, scales, out, n, gs, f32, tile, False)
+    return out
+
+
+def pack_w8_cb(weight: torch.Tensor, chunk: int = 2048) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 weight [N, K] to row-wise e4m3 [N, K] + fp32 scales [1, N] for Blackwell cuBLASLt _scaled_mm."""
+
+    n, k = weight.shape
+    dev = weight.device
+    w8 = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=dev)
+    scales = torch.empty((1, n), dtype=torch.float32, device=dev)
+    for r0 in range(0, n, chunk):
+        r1 = min(r0 + chunk, n)
+        wf = weight[r0:r1].float()
+        amax = wf.abs().amax(-1, keepdim=True)
+        sc = torch.where(amax > 0.0, amax / 448.0, torch.ones_like(amax)).clamp_min(1e-12)
+        w8[r0:r1] = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        scales[0, r0:r1] = sc.view(-1)
+    return w8.contiguous(), scales.contiguous()
+
+
+_HAD128_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def pack_w8_cb_rot(weight: torch.Tensor, suh: torch.Tensor, chunk: int = 2048) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pre-rotate BF16 weight [N, K] by (W / suh) @ block_diag(H_128) + rot_rows_fp8 P-order perm16, then quantize
+    row-wise to e4m3 [N, K] + fp32 scales [1, N] so cuBLASLt _scaled_mm consumes rot_rows_fp8 output directly."""
+
+    n, k = weight.shape
+    dev = weight.device
+    if dev not in _HAD128_CACHE:
+        H = torch.tensor([[1.0]], dtype=torch.float32, device=dev)
+        for _ in range(7):
+            H = torch.cat([torch.cat([H, H], dim=1), torch.cat([H, -H], dim=1)], dim=0)
+        H = (H / (128.0 ** 0.5)).contiguous()
+        perm16 = torch.tensor([0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15], device=dev)
+        _HAD128_CACHE[dev] = (H, perm16)
+    H, perm16 = _HAD128_CACHE[dev]
+    inv_suh = (1.0 / suh.to(device=dev, dtype=torch.float32)).view(1, k)
+    w8 = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=dev)
+    scales = torch.empty((1, n), dtype=torch.float32, device=dev)
+    for r0 in range(0, n, chunk):
+        r1 = min(r0 + chunk, n)
+        m = r1 - r0
+        wr = (weight[r0:r1].float() * inv_suh).view(m, k // 128, 128) @ H
+        wr = wr.view(m, k // 16, 16)[:, :, perm16].reshape(m, k)
+        amax = wr.abs().amax(-1, keepdim=True)
+        sc = torch.where(amax > 0.0, amax / 448.0, torch.ones_like(amax)).clamp_min(1e-12)
+        w8[r0:r1] = (wr / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        scales[0, r0:r1] = sc.view(-1)
+    return w8.contiguous(), scales.contiguous()
+
+
+def quantize_rows_rm_into(x: torch.Tensor, x8: torch.Tensor, a: torch.Tensor) -> None:
+    """Single-pass CUDA row-major e4m3 quantization into preallocated (x8 [M, K], a [M])."""
+
+    m, k = x.shape
+    if (x.dtype == torch.bfloat16 and x.stride(1) == 1 and (x.data_ptr() & 15) == 0 and
+            (m == 1 or x.stride(0) % 8 == 0) and k % 16 == 0 and x8.is_contiguous() and a.is_contiguous()):
+        _ext().qmm_quantize_rows_rm(x, x8, a)
+    else:
+        xf = x.float()
+        amax = xf.abs().amax(-1, keepdim=True)
+        sc = torch.where(amax > 0.0, amax / 448.0, torch.ones_like(amax))
+        x8.view(torch.float8_e4m3fn).copy_((xf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+        a.view(-1).copy_(sc.view(-1))
+
+
+def quantize_rows_rm(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    x8 = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    a = torch.empty((m,), dtype=torch.float32, device=x.device)
+    quantize_rows_rm_into(x, x8, a)
+    return x8, a
+
+
+def prefill_matmul8_cb(xq: tuple[torch.Tensor, torch.Tensor], w8: torch.Tensor, scales: torch.Tensor, n: int, *,
+                       out: torch.Tensor | None = None) -> torch.Tensor:
+    """Blackwell cuBLASLt FP8 row-wise scaled matmul (bf16 out), auto-splitting N > 4096 to stay at 175+ TFLOPS."""
+
+    x8, a = xq
+    x8_f8 = x8.view(torch.float8_e4m3fn)
+    sa = a.view(-1, 1)
+    if out is None:
+        out = torch.empty((x8_f8.shape[0], n), dtype=torch.bfloat16, device=x8_f8.device)
+    if n <= 4096:
+        torch._scaled_mm(x8_f8, w8.t(), scale_a=sa, scale_b=scales, out_dtype=torch.bfloat16, out=out)
+    else:
+        # cuBLASLt on GB10 drops 3x above N=4096; strided direct slices keep 170+ TFLOPS bit-exact with zero copies.
+        c = min(4096, max(128, ((n // 2) // 128) * 128))
+        off = 0
+        while off < n:
+            hi = min(off + c, n)
+            torch._scaled_mm(x8_f8, w8[off:hi].t(), scale_a=sa, scale_b=scales[:, off:hi],
+                             out_dtype=torch.bfloat16, out=out[:, off:hi])
+            off = hi
     return out

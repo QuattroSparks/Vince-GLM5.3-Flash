@@ -60,15 +60,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #define ROCE_MAX_PEERS 16
 #define ROCE_MAX_HCAS 4
-#define ROCE_SLOTS 2
+#define ROCE_SLOTS 3
 #define ROCE_FLAG_STRIDE 128
 #define ROCE_PORT 1
-#define ROCE_SEND_DEPTH 256
-#define ROCE_ABI_VERSION 1007
+#define ROCE_SEND_DEPTH 1024
+#define ROCE_ABI_VERSION 1008
+#define ROCE_MAX_SUB 8
 #define ROCE_LEN_OFFSET 64            // a stripe flag's length word (ring), in its ROCE_FLAG_STRIDE bytes
 #define ROCE_FWD_BIT ((uint64_t)1 << 32)   // wr_id of a relayed stripe
 #define ROCE_MAX_RELAY ROCE_MAX_HCAS
@@ -118,8 +120,13 @@ typedef struct {
     int n_relay;
     int relay_src[ROCE_MAX_RELAY], relay_stripe[ROCE_MAX_RELAY], relay_dst[ROCE_MAX_RELAY];
     uint32_t relay_last[ROCE_MAX_RELAY];
+    int relay_sub[ROCE_MAX_RELAY];
+    uint32_t relay_nb[ROCE_MAX_RELAY];
+    int relay_nsub[ROCE_MAX_RELAY];
+    int max_sub;                                    // TF_GLM_PF_XCHG_SUB (default 8)
     int dmb;                                        // TF_GLM_PF_XCHG_DMB
     uint64_t fwd_outstanding;
+    uint64_t fwd_slot_out[ROCE_SLOTS];
     uint64_t fwd_posted;
     roce_hca_t hca[ROCE_MAX_HCAS];
     uint8_t *region;
@@ -164,7 +171,7 @@ int roce_layout(int world, uint64_t slot_bytes, uint64_t send_slot_bytes, uint64
     if (slot_bytes > ((uint64_t)1 << 40) ||
         __builtin_mul_overflow((uint64_t)world * ROCE_SLOTS, slot_bytes, &recv_bytes) ||
         __builtin_mul_overflow(
-            (uint64_t)world * ROCE_SLOTS * ROCE_MAX_HCAS,
+            (uint64_t)world * ROCE_SLOTS * ROCE_MAX_HCAS * (1 + ROCE_MAX_SUB),
             (uint64_t)ROCE_FLAG_STRIDE,
             &flag_bytes) ||
         __builtin_mul_overflow((uint64_t)ROCE_SLOTS, send_slot_bytes, &send_bytes) ||
@@ -257,7 +264,7 @@ static int open_hca(roce_ctx_t *c, int h, const char *name) {
         attr.cap.max_recv_wr = 1;
         attr.cap.max_send_sge = 1;
         attr.cap.max_recv_sge = 1;
-        attr.cap.max_inline_data = 16;
+        attr.cap.max_inline_data = 64;
         hca->qp[p] = ibv_create_qp(hca->pd, &attr);
         if (hca->qp[p] == NULL) {
             set_err(c, "ibv_create_qp", errno);
@@ -369,10 +376,30 @@ int roce_set_ring(roce_ctx_t *c) {
     return 0;
 }
 
-// the relay flag of stripe s of src's slot (exchange): after every regular flag (world * SLOTS * n_flag of them)
-static uint64_t relay_flag_index(const roce_ctx_t *c, int src, uint32_t slot, int s) {
+// the relay sub-flag k of stripe s of src's slot (exchange): after every regular flag (world * SLOTS * n_flag)
+static uint64_t relay_sub_flag_index(const roce_ctx_t *c, int src, uint32_t slot, int s, int k) {
     return (uint64_t)c->world * ROCE_SLOTS * (uint64_t)c->n_flag +
-           (((uint64_t)src * ROCE_SLOTS + slot) * (uint64_t)c->n_flag + (uint64_t)s);
+           ((((uint64_t)src * ROCE_SLOTS + slot) * (uint64_t)c->n_flag + (uint64_t)s) * (uint64_t)ROCE_MAX_SUB +
+            (uint64_t)k);
+}
+
+static int sub_count(const roce_ctx_t *c, uint32_t stripe_bytes) {
+    int lim = c->max_sub;
+    if (lim <= 1 || stripe_bytes < (256u << 10)) {
+        return 1;
+    }
+    int n = (int)(stripe_bytes / (256u << 10));
+    if (n > lim) n = lim;
+    return n < 1 ? 1 : n;
+}
+
+static void sub_range(uint32_t stripe_bytes, int n_sub, int k, uint64_t *off, uint32_t *len) {
+    const uint32_t total = stripe_bytes / 16u;
+    const uint32_t base = total / (uint32_t)n_sub;
+    const uint32_t extra = total % (uint32_t)n_sub;
+    const uint32_t start = (uint32_t)k * base + ((uint32_t)k < extra ? (uint32_t)k : extra);
+    *off = (uint64_t)start * 16u;
+    *len = (base + ((uint32_t)k < extra ? 1u : 0u)) * 16u;
 }
 
 int roce_set_exchange(roce_ctx_t *c, uint64_t relay_off) {
@@ -512,6 +539,7 @@ static int drain_cq(roce_ctx_t *c, int h) {
         c->hca[h].outstanding[wc[i].wr_id & 0xffu] -= 1;
         if (wc[i].wr_id & ROCE_FWD_BIT) {
             c->fwd_outstanding -= 1;
+            c->fwd_slot_out[(wc[i].wr_id >> 33) & 3u] -= 1;
         }
         c->hca[h].writes_completed += 1;
         c->writes_completed += 1;
@@ -525,18 +553,16 @@ static void stripe_range(uint32_t nbytes, int n_stripe, int s, uint64_t *offset,
 // word and its relay flag (stripe s goes by the next rank when even, by the previous one when odd)
 static int post_relay_stripes(roce_ctx_t *c, int p, uint8_t *send, uint32_t seq, uint32_t nbytes, int bcast) {
     const int w = c->world, next = (c->rank + 1) % w, prev = (c->rank + w - 1) % w, across = (c->rank + 2) % w;
-    const uint32_t slot = seq & 1u;
+    const uint32_t slot = seq % ROCE_SLOTS;
     uint32_t seq_copy = seq, len_copy = nbytes;
     for (int s = 0; s < c->n_flag; s++) {
         if (((s % 2 == 0) ? next : prev) != p) {
             continue;
         }
-        // the other stripe's HCA: this link's domain that the relayed stripe coming the other way does not take
-        // (forward sends stripe s on stripe_hca[dst][s]), so a link's two domains carry the same bytes
         const int sv = (s + 1) % c->n_flag;
         const int h = c->stripe_hca[p][sv];
         roce_hca_t *hca = &c->hca[h];
-        while (hca->outstanding[p] >= ROCE_SEND_DEPTH / 4) {
+        while (hca->outstanding[p] >= ROCE_SEND_DEPTH / 32) {
             if (drain_cq(c, h) != 0) {
                 return -1;
             }
@@ -549,51 +575,61 @@ static int post_relay_stripes(roce_ctx_t *c, int p, uint8_t *send, uint32_t seq,
         uint64_t offset;
         uint32_t bytes;
         stripe_range(nbytes, c->n_flag, s, &offset, &bytes);
+        const int n_sub = sub_count(c, bytes);
         const uint64_t remote = c->peer_addr[p];
-        const uint64_t flag_at = remote + c->flag_off + relay_flag_index(c, c->rank, slot, s) * ROCE_FLAG_STRIDE;
-        struct ibv_sge flag_sge = {.addr = (uint64_t)(uintptr_t)&seq_copy, .length = 4, .lkey = 0};
-        struct ibv_send_wr flag_wr;
-        memset(&flag_wr, 0, sizeof(flag_wr));
-        flag_wr.wr_id = (uint64_t)p;
-        flag_wr.sg_list = &flag_sge;
-        flag_wr.num_sge = 1;
-        flag_wr.opcode = IBV_WR_RDMA_WRITE;
-        flag_wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
-        flag_wr.wr.rdma.remote_addr = flag_at;
-        flag_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
-        struct ibv_sge len_sge = {.addr = (uint64_t)(uintptr_t)&len_copy, .length = 4, .lkey = 0};
-        struct ibv_send_wr len_wr;
-        memset(&len_wr, 0, sizeof(len_wr));
-        len_wr.wr_id = (uint64_t)p;
-        len_wr.next = &flag_wr;
-        len_wr.sg_list = &len_sge;
-        len_wr.num_sge = 1;
-        len_wr.opcode = IBV_WR_RDMA_WRITE;
-        len_wr.send_flags = IBV_SEND_INLINE;
-        len_wr.wr.rdma.remote_addr = flag_at + ROCE_LEN_OFFSET;
-        len_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
-        struct ibv_send_wr data_wr, *first_wr = &len_wr;
-        struct ibv_sge data_sge;
-        if (bytes != 0) {
-            data_sge = (struct ibv_sge){.addr = (uint64_t)(uintptr_t)(send + (bcast ? 0 : (size_t)across * nbytes) + offset),
-                                        .length = bytes, .lkey = hca->mr->lkey};
-            memset(&data_wr, 0, sizeof(data_wr));
-            data_wr.wr_id = (uint64_t)p;
-            data_wr.next = &len_wr;
-            data_wr.sg_list = &data_sge;
-            data_wr.num_sge = 1;
-            data_wr.opcode = IBV_WR_RDMA_WRITE;
-            data_wr.wr.rdma.remote_addr = remote + c->recv_off +
-                                          ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes + c->relay_off +
-                                          offset;
-            data_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
-            first_wr = &data_wr;
-        }
-        struct ibv_send_wr *bad = NULL;
-        int rc = ibv_post_send(hca->qp[p], first_wr, &bad);
-        if (rc != 0) {
-            set_err(c, "ibv_post_send(exchange relay stripe)", rc);
-            return -1;
+        const uint64_t base_remote = remote + c->recv_off +
+                                     ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes + c->relay_off + offset;
+        const uint8_t *base_local = send + (bcast ? 0 : (size_t)across * nbytes) + offset;
+        for (int k = 0; k < n_sub; k++) {
+            uint64_t sub_off;
+            uint32_t sub_bytes;
+            sub_range(bytes, n_sub, k, &sub_off, &sub_bytes);
+            const uint64_t flag_at = remote + c->flag_off +
+                                     relay_sub_flag_index(c, c->rank, slot, s, k) * ROCE_FLAG_STRIDE;
+            struct ibv_sge flag_sge = {.addr = (uint64_t)(uintptr_t)&seq_copy, .length = 4, .lkey = 0};
+            struct ibv_send_wr flag_wr;
+            memset(&flag_wr, 0, sizeof(flag_wr));
+            flag_wr.wr_id = (uint64_t)p;
+            flag_wr.sg_list = &flag_sge;
+            flag_wr.num_sge = 1;
+            flag_wr.opcode = IBV_WR_RDMA_WRITE;
+            flag_wr.send_flags = IBV_SEND_INLINE | (k == n_sub - 1 ? IBV_SEND_SIGNALED : 0);
+            flag_wr.wr.rdma.remote_addr = flag_at;
+            flag_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
+            struct ibv_send_wr len_wr, data_wr, *first_wr = &flag_wr;
+            struct ibv_sge len_sge, data_sge;
+            if (k == 0) {
+                len_sge = (struct ibv_sge){.addr = (uint64_t)(uintptr_t)&len_copy, .length = 4, .lkey = 0};
+                memset(&len_wr, 0, sizeof(len_wr));
+                len_wr.wr_id = (uint64_t)p;
+                len_wr.next = first_wr;
+                len_wr.sg_list = &len_sge;
+                len_wr.num_sge = 1;
+                len_wr.opcode = IBV_WR_RDMA_WRITE;
+                len_wr.send_flags = IBV_SEND_INLINE;
+                len_wr.wr.rdma.remote_addr = flag_at + ROCE_LEN_OFFSET;
+                len_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
+                first_wr = &len_wr;
+            }
+            if (sub_bytes != 0) {
+                data_sge = (struct ibv_sge){.addr = (uint64_t)(uintptr_t)(base_local + sub_off),
+                                            .length = sub_bytes, .lkey = hca->mr->lkey};
+                memset(&data_wr, 0, sizeof(data_wr));
+                data_wr.wr_id = (uint64_t)p;
+                data_wr.next = first_wr;
+                data_wr.sg_list = &data_sge;
+                data_wr.num_sge = 1;
+                data_wr.opcode = IBV_WR_RDMA_WRITE;
+                data_wr.wr.rdma.remote_addr = base_remote + sub_off;
+                data_wr.wr.rdma.rkey = c->peer_rkey[sv][p];
+                first_wr = &data_wr;
+            }
+            struct ibv_send_wr *bad = NULL;
+            int rc = ibv_post_send(hca->qp[p], first_wr, &bad);
+            if (rc != 0) {
+                set_err(c, "ibv_post_send(exchange relay sub-stripe)", rc);
+                return -1;
+            }
         }
         hca->outstanding[p] += 1;
         hca->bytes_posted += bytes;
@@ -610,7 +646,7 @@ static int post_op(roce_ctx_t *c, uint32_t seq, uint32_t nbytes, int bcast) {
                  nbytes);
         return -1;
     }
-    uint32_t slot = seq & 1u;
+    uint32_t slot = seq % ROCE_SLOTS;
     uint8_t *send = c->region + c->send_off + (size_t)slot * c->send_slot_bytes;
     if (c->xchg && (uint64_t)nbytes > c->slot_bytes - c->relay_off) {
         snprintf(c->err, sizeof(c->err), "RoCE exchange: a %u-byte block past the relay area", nbytes);
@@ -743,56 +779,54 @@ static void stripe_range(uint32_t nbytes, int n_stripe, int s, uint64_t *offset,
     *bytes = (base + ((uint32_t)s < extra ? 1u : 0u)) * 16;
 }
 
-// relay entry e's stripe of sequence seq (arrived here in recv[src][slot]) on to dst, at the same place there
-static int forward(roce_ctx_t *c, int e, uint32_t seq) {
+// forward sub-stripe k of [0..n_sub-1] of relay entry e's stripe for sequence seq to dst
+static int forward_sub(roce_ctx_t *c, int e, uint32_t seq, uint32_t nbytes, int k, int n_sub) {
     const int src = c->relay_src[e], s = c->relay_stripe[e], dst = c->relay_dst[e];
-    const uint32_t slot = seq & 1u;
-    const uint64_t flag_index = (((uint64_t)src * ROCE_SLOTS + slot) * (uint64_t)c->n_flag + (uint64_t)s);
-    const uint64_t watched = c->xchg ? relay_flag_index(c, src, slot, s) : flag_index;   // where the stripe announced
-    volatile uint32_t *len = (volatile uint32_t *)(c->region + c->flag_off + watched * ROCE_FLAG_STRIDE +
-                                                   ROCE_LEN_OFFSET);
-    const uint32_t nbytes = __atomic_load_n(len, __ATOMIC_ACQUIRE);
-    if (nbytes == 0 || nbytes % 16 != 0 || nbytes > (c->xchg ? c->slot_bytes - c->relay_off : c->slot_bytes)) {
-        snprintf(c->err, sizeof(c->err), "RoCE ring: rank %d's payload length %u (seq %u) is invalid", src, nbytes,
-                 seq);
-        return -1;
-    }
-    uint64_t offset;
-    uint32_t bytes;
+    const uint32_t slot = seq % ROCE_SLOTS;
+    const int is_last = (k == n_sub - 1);
+    uint64_t offset, sub_off;
+    uint32_t bytes, sub_bytes;
     stripe_range(nbytes, c->n_flag, s, &offset, &bytes);
+    sub_range(bytes, n_sub, k, &sub_off, &sub_bytes);
     const int h = c->stripe_hca[dst][s];
     roce_hca_t *hca = &c->hca[h];
-    while (hca->outstanding[dst] >= ROCE_SEND_DEPTH / 4) {
-        if (drain_cq(c, h) != 0) {
-            return -1;
-        }
-        if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
-            snprintf(c->err, sizeof(c->err), "RoCE proxy stopped while relaying to rank %d", dst);
-            return -1;
+    if (is_last) {
+        while (hca->outstanding[dst] >= ROCE_SEND_DEPTH / 16) {
+            if (drain_cq(c, h) != 0) {
+                return -1;
+            }
+            if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+                snprintf(c->err, sizeof(c->err), "RoCE proxy stopped while relaying to rank %d", dst);
+                return -1;
+            }
         }
     }
     uint32_t seq_copy = seq;
     const uint64_t remote = c->peer_addr[dst];
+    const uint64_t flag_index = (((uint64_t)src * ROCE_SLOTS + slot) * (uint64_t)c->n_flag + (uint64_t)s);
+    const uint64_t wr_id = ((uint64_t)slot << 33) | ROCE_FWD_BIT | (uint64_t)dst;
     struct ibv_sge flag_sge = {.addr = (uint64_t)(uintptr_t)&seq_copy, .length = 4, .lkey = 0};
-    struct ibv_send_wr flag_wr;
-    memset(&flag_wr, 0, sizeof(flag_wr));
-    flag_wr.wr_id = (uint64_t)dst | ROCE_FWD_BIT;
-    flag_wr.sg_list = &flag_sge;
-    flag_wr.num_sge = 1;
-    flag_wr.opcode = IBV_WR_RDMA_WRITE;
-    flag_wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
-    flag_wr.wr.rdma.remote_addr = remote + c->flag_off + flag_index * ROCE_FLAG_STRIDE;
-    flag_wr.wr.rdma.rkey = c->peer_rkey[s][dst];
-    struct ibv_send_wr data_wr, *first_wr = &flag_wr;
+    struct ibv_send_wr flag_wr, data_wr, *first_wr = NULL;
     struct ibv_sge data_sge;
-    if (bytes != 0) {
-        const uint64_t at = c->recv_off + ((uint64_t)src * ROCE_SLOTS + slot) * c->slot_bytes + offset;
-        const uint64_t from = at + (c->xchg ? c->relay_off : 0);     // exchange: the stripe sits in the relay area
-        data_sge = (struct ibv_sge){.addr = (uint64_t)(uintptr_t)(c->region + from), .length = bytes,
+    if (is_last) {
+        memset(&flag_wr, 0, sizeof(flag_wr));
+        flag_wr.wr_id = wr_id;
+        flag_wr.sg_list = &flag_sge;
+        flag_wr.num_sge = 1;
+        flag_wr.opcode = IBV_WR_RDMA_WRITE;
+        flag_wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+        flag_wr.wr.rdma.remote_addr = remote + c->flag_off + flag_index * ROCE_FLAG_STRIDE;
+        flag_wr.wr.rdma.rkey = c->peer_rkey[s][dst];
+        first_wr = &flag_wr;
+    }
+    if (sub_bytes != 0) {
+        const uint64_t at = c->recv_off + ((uint64_t)src * ROCE_SLOTS + slot) * c->slot_bytes + offset + sub_off;
+        const uint64_t from = at + (c->xchg ? c->relay_off : 0);
+        data_sge = (struct ibv_sge){.addr = (uint64_t)(uintptr_t)(c->region + from), .length = sub_bytes,
                                     .lkey = hca->mr->lkey};
         memset(&data_wr, 0, sizeof(data_wr));
-        data_wr.wr_id = (uint64_t)dst | ROCE_FWD_BIT;
-        data_wr.next = &flag_wr;
+        data_wr.wr_id = wr_id;
+        data_wr.next = first_wr;
         data_wr.sg_list = &data_sge;
         data_wr.num_sge = 1;
         data_wr.opcode = IBV_WR_RDMA_WRITE;
@@ -800,21 +834,25 @@ static int forward(roce_ctx_t *c, int e, uint32_t seq) {
         data_wr.wr.rdma.rkey = c->peer_rkey[s][dst];
         first_wr = &data_wr;
     }
-    struct ibv_send_wr *bad = NULL;
-    int rc = ibv_post_send(hca->qp[dst], first_wr, &bad);
-    if (rc != 0) {
-        set_err(c, "ibv_post_send(relay)", rc);
-        return -1;
+    if (first_wr != NULL) {
+        struct ibv_send_wr *bad = NULL;
+        int rc = ibv_post_send(hca->qp[dst], first_wr, &bad);
+        if (rc != 0) {
+            set_err(c, "ibv_post_send(relay sub)", rc);
+            return -1;
+        }
     }
-    hca->outstanding[dst] += 1;
-    hca->bytes_posted += bytes;
-    c->fwd_outstanding += 1;
-    c->fwd_posted += 1;
+    hca->bytes_posted += sub_bytes;
+    if (is_last) {
+        hca->outstanding[dst] += 1;
+        c->fwd_outstanding += 1;
+        c->fwd_slot_out[slot] += 1;
+        c->fwd_posted += 1;
+    }
     return 0;
 }
 
-// relay every stripe that has arrived (until: 0), or every one up to sequence ``until``, waiting for those (they
-// have arrived: this rank's kernel for that sequence waited on them); returns how many were relayed, -1 on failure
+// cut-through relay: forward every arrived sub-stripe (until: 0), or wait until seq == until is fully forwarded
 static int relay(roce_ctx_t *c, uint32_t until) {
     int done = 0;
     for (int e = 0; e < c->n_relay; e++) {
@@ -823,52 +861,70 @@ static int relay(roce_ctx_t *c, uint32_t until) {
             if (until != 0 && (int32_t)(seq - until) > 0) {
                 break;
             }
-            const uint64_t flag_index = c->xchg ? relay_flag_index(c, c->relay_src[e], seq & 1u, c->relay_stripe[e])
-                                                : (((uint64_t)c->relay_src[e] * ROCE_SLOTS + (seq & 1u)) *
-                                                       (uint64_t)c->n_flag + (uint64_t)c->relay_stripe[e]);
+            const uint32_t slot = seq % ROCE_SLOTS;
+            const int src = c->relay_src[e], s = c->relay_stripe[e];
+            const int k = c->relay_sub[e];
+            const uint64_t flag_index = c->xchg ? relay_sub_flag_index(c, src, slot, s, k)
+                                                : (((uint64_t)src * ROCE_SLOTS + slot) * (uint64_t)c->n_flag +
+                                                   (uint64_t)s);
             volatile uint32_t *flag = (volatile uint32_t *)(c->region + c->flag_off + flag_index * ROCE_FLAG_STRIDE);
             if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != seq) {
                 if (until == 0) {
                     break;
                 }
                 if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
-                    snprintf(c->err, sizeof(c->err), "RoCE proxy stopped waiting to relay rank %d's seq %u",
-                             c->relay_src[e], seq);
+                    snprintf(c->err, sizeof(c->err), "RoCE proxy stopped waiting to relay rank %d's seq %u sub %d",
+                             src, seq, k);
                     return -1;
                 }
                 continue;
             }
-            // TF_GLM_PF_XCHG_DMB=1 (2026-11-10, after christopherowen/dgx-spark-networking's proxy, Apache-2.0):
-            // rdma-core's device-to-CPU barrier after observing a NIC-written flag, before the length word is read
-            // and the stripe relayed (a C acquire load alone need not order against the NIC's DMA)
-            if (c->dmb) {
 #if defined(__aarch64__)
-                __asm__ volatile("dmb oshld" ::: "memory");
+            __asm__ volatile("dmb oshld" ::: "memory");
 #else
-                __sync_synchronize();
+            __sync_synchronize();
 #endif
+            if (k == 0) {
+                volatile uint32_t *len = (volatile uint32_t *)((volatile uint8_t *)flag + ROCE_LEN_OFFSET);
+                const uint32_t nbytes = __atomic_load_n(len, __ATOMIC_ACQUIRE);
+                if (nbytes == 0 || nbytes % 16 != 0 ||
+                    nbytes > (c->xchg ? c->slot_bytes - c->relay_off : c->slot_bytes)) {
+                    snprintf(c->err, sizeof(c->err), "RoCE ring: rank %d's payload length %u (seq %u) is invalid",
+                             src, nbytes, seq);
+                    return -1;
+                }
+                uint64_t s_off;
+                uint32_t s_bytes;
+                stripe_range(nbytes, c->n_flag, s, &s_off, &s_bytes);
+                c->relay_nb[e] = nbytes;
+                c->relay_nsub[e] = c->xchg ? sub_count(c, s_bytes) : 1;
             }
-            if (forward(c, e, seq) != 0) {
+            if (forward_sub(c, e, seq, c->relay_nb[e], k, c->relay_nsub[e]) != 0) {
                 return -1;
             }
-            c->relay_last[e] = seq;
+            if (k + 1 >= c->relay_nsub[e]) {
+                c->relay_last[e] = seq;
+                c->relay_sub[e] = 0;
+            } else {
+                c->relay_sub[e] = k + 1;
+            }
             done++;
         }
     }
     return done;
 }
 
-// every relayed stripe read out by the NIC (its signaled flag completed)
-static int relays_drained(roce_ctx_t *c) {
-    while (c->fwd_outstanding != 0) {
+// drain only relays reading from ``slot`` (3-slot flow control: avoids stalling on s - 1!)
+static int drain_fwd_slot(roce_ctx_t *c, uint32_t slot) {
+    while (c->fwd_slot_out[slot] != 0) {
         for (int h = 0; h < c->n_hca; h++) {
             if (drain_cq(c, h) != 0) {
                 return -1;
             }
         }
         if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
-            snprintf(c->err, sizeof(c->err), "RoCE proxy stopped with %llu relays outstanding",
-                     (unsigned long long)c->fwd_outstanding);
+            snprintf(c->err, sizeof(c->err), "RoCE proxy stopped with %llu relays outstanding in slot %u",
+                     (unsigned long long)c->fwd_slot_out[slot], slot);
             return -1;
         }
     }
@@ -907,12 +963,25 @@ static void place_proxy(void) {
     if (best < 0 || best == worst) {
         return;
     }
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+    static atomic_int next_slot = 0;
+    int slot = atomic_fetch_add_explicit(&next_slot, 1, memory_order_relaxed);
+    long big[256];
+    int nbig = 0;
+    for (long cpu = 0; cpu < ncpu && nbig < 256; cpu++) {
+        if (cap[cpu] > (best + worst) / 2) {
+            big[nbig++] = cpu;
+        }
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (long cpu = 0; cpu < ncpu; cpu++) {
-        if (cap[cpu] > (best + worst) / 2) {
-            CPU_SET(cpu, &set);
-        }
+    // Reserve highest big core (e.g. 19) for decode roce_proxy; assign 18, 17, 16... to pf_xchg proxies.
+    if (nbig >= 4) {
+        int idx = nbig - 2 - (slot % 3);
+        if (idx < 0) idx = 0;
+        CPU_SET(big[idx], &set);
+    } else {
+        for (int i = 0; i < nbig; i++) CPU_SET(big[i], &set);
     }
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
@@ -923,6 +992,11 @@ static void *proxy_main(void *arg) {
     {
         const char *d = getenv("TF_GLM_PF_XCHG_DMB");
         c->dmb = d != NULL && d[0] == '1';
+        const char *sv = getenv("TF_GLM_PF_XCHG_SUB");
+        int ms = (sv && *sv) ? atoi(sv) : ROCE_MAX_SUB;
+        if (ms < 1) ms = 1;
+        if (ms > ROCE_MAX_SUB) ms = ROCE_MAX_SUB;
+        c->max_sub = ms;
     }
     volatile uint32_t *ctrl = (volatile uint32_t *)(c->region + c->ctrl_off);
     // Spin while ops are flowing.  After ROCE_IDLE_SPINS polls without a
@@ -974,12 +1048,11 @@ static void *proxy_main(void *arg) {
             return NULL;
         }
         for (uint32_t s = c->last_seq + 1; pending > 0; s++, pending--) {
-            uint32_t nbytes = ctrl[4 + (s & 1u)];
+            uint32_t nbytes = ctrl[4 + (s % ROCE_SLOTS)];
             const int bcast = c->xchg && (nbytes & 1u);
             nbytes &= ~1u;
-            // ring: sequence s - 1's relays posted and read out first, so no neighbour's s + 1 (which waits on
-            // this payload) can overwrite a slot that is still being relayed
-            if (c->ring && s != 1 && (relay(c, s - 1) < 0 || relays_drained(c) != 0)) {
+            // 3-slot ring flow control: only seq s - 2 shares the slot neighbour's s + 1 will write!
+            if (c->ring && s >= 3 && (relay(c, s - 2) < 0 || drain_fwd_slot(c, (s - 2) % ROCE_SLOTS) != 0)) {
                 atomic_store(&c->failed, 1);
                 return NULL;
             }

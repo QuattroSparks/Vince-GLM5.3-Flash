@@ -125,7 +125,7 @@ def tensors(obj: Any) -> list[torch.Tensor]:
                 walk(v, depth + 1)
         elif hasattr(t, "__dict__") and not isinstance(t, (int, float, str, bool, torch.device)):
             for k, v in vars(t).items():
-                if k in ("w8", "w8_scales"):
+                if k in ("w8", "w8_scales", "w8_cb", "w8_cb_scales"):
                     continue
                 walk(v, depth + 1)
 
@@ -319,3 +319,60 @@ ACTIVE: Prefetch | None = None         # set by forward.compute for a decode win
 def site(index: int, name: str) -> None:
     if ACTIVE is not None:
         ACTIVE.site(index, name)
+
+
+class DraftPrefetch:
+    """L2 weight prefetch during DFlash2 block passes (TF_GLM_DFLASH_L2PF, default on when TF_GLM_L2PF is on).
+    Sites per DFlash2 layer i:
+      (i, "o"): L.o during attention core
+      (i, "a"): L.post_norm, L.m_base, L.m_kp, L.gu, L.down during L.o's RoCE wait
+      (i, "f"): next layer's in_norm, a_base, a_kp, qkv, o (or d.norm, draft_head, hproj after last layer) during L.down's RoCE wait"""
+
+    def __init__(self, d, settings: Settings | None = None) -> None:
+        self.s = settings or Settings.from_env()
+        self.sites: dict[tuple[int, str], tuple[int, int, int]] = {}
+        budget = int(self.s.mb * (1 << 20))
+        rows: list[tuple[int, int]] = []
+        layers = list(d.layers)
+        for i, L in enumerate(layers):
+            nxt = layers[i + 1] if i + 1 < len(layers) else None
+            head = d.w.draft_head if d.w.draft_head is not None else d.w.head
+            plan = {
+                "o": [L.o],
+                "a": [L.post_norm, L.m_base, L.m_kp, L.gu, L.down],
+                "f": ([nxt.in_norm, nxt.a_base, nxt.a_kp, nxt.qkv, nxt.o] if nxt is not None
+                      else [d.norm, head, d.hproj]),
+            }
+            for name, groups in plan.items():
+                if name not in self.s.sites or not groups:
+                    continue
+                spans = ranges(groups, budget)
+                p = pieces(spans, self.s.piece)
+                if p:
+                    per = self.s.threads if self.s.mode == 0 else self.s.threads // 32
+                    grid = self.s.blocks or max(1, min(48, -(-len(p) // per)))
+                    self.sites[(i, name)] = (len(rows), len(p), grid)
+                    rows += p
+        dev = d.dev
+        self.table = torch.tensor(rows or [(0, 0)], dtype=torch.int64, device=dev).view(-1, 2).contiguous()
+        self.sink = torch.zeros((1,), dtype=torch.int32, device=dev)
+        self.side = torch.cuda.Stream(device=dev) if torch.cuda.is_available() else None
+        if self.side is not None:
+            _ext()
+        self.forked = False
+
+    def site(self, index: int, name: str) -> None:
+        key = self.sites.get((index, name))
+        if key is None or self.side is None:
+            return
+        first, count, grid = key
+        main = torch.cuda.current_stream()
+        self.side.wait_stream(main)
+        with torch.cuda.stream(self.side):
+            _ext().prefetch(self.table, first, count, self.s.mode, grid, self.s.threads, self.sink)
+        self.forked = True
+
+    def join(self) -> None:
+        if self.forked:
+            torch.cuda.current_stream().wait_stream(self.side)
+            self.forked = False

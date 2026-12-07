@@ -14,7 +14,14 @@ void exl3_down_epilogue_cuda(const at::Tensor&, const at::Tensor&, const at::Ten
 void exl3_prompt_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                       const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                       const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t,
-                      double, int64_t, int64_t, bool, const c10::optional<at::Tensor>&);
+                      double, int64_t, int64_t, bool, const c10::optional<at::Tensor>&,
+                      const c10::optional<at::Tensor>&);
+void exl3_rot_rows_fp8_cuda(const at::Tensor&, int64_t, const at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t);
+void exl3_prompt_fp8_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                          const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                          const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t,
+                          int64_t, int64_t, double, int64_t, bool, const c10::optional<at::Tensor>&,
+                          const c10::optional<at::Tensor>&);
 void exl3_rot_rows_cuda(const at::Tensor&, int64_t, const at::Tensor&, at::Tensor&, int64_t, int64_t);
 void exl3_dec_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                    const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -96,7 +103,8 @@ void prompt(const at::Tensor& Xg, const at::Tensor& Xu, const at::Tensor& Tg, co
             const at::Tensor& Td, const at::Tensor& items, const at::Tensor& counts, const at::Tensor& members,
             const at::Tensor& svh_g, const at::Tensor& svh_u, const at::Tensor& suh_d, const at::Tensor& svh_d,
             at::Tensor xd, at::Tensor y, int64_t D, int64_t N, int64_t E, int64_t max_items, double limit,
-            int64_t pass, int64_t slots, bool shx, c10::optional<at::Tensor> order) {
+            int64_t pass, int64_t slots, bool shx, c10::optional<at::Tensor> order,
+            c10::optional<at::Tensor> wts = c10::nullopt) {
     const at::cuda::CUDAGuard guard(Xg.device());
     for (auto* t : {&Xg, &Xu, &svh_g, &svh_u, &suh_d, &svh_d}) check(*t, at::kHalf, "prompt: fp16 input");
     for (auto* t : {&Tg, &Tu, &Td, &items, &counts, &members}) check(*t, at::kInt, "prompt: int32 input");
@@ -106,8 +114,46 @@ void prompt(const at::Tensor& Xg, const at::Tensor& Xu, const at::Tensor& Tg, co
     TORCH_CHECK(!shx || Xg.data_ptr() == Xu.data_ptr(), "prompt: shared rows take one Xh for gate and up");
     TORCH_CHECK(slots > 0, "prompt: slots");
     if (order.has_value()) check(*order, at::kInt, "prompt: order");
+    if (wts.has_value()) {
+        check(*wts, at::kFloat, "prompt: wts");
+        TORCH_CHECK(y.scalar_type() == at::kFloat, "prompt: fused combine requires fp32 y");
+    }
     exl3_prompt_cuda(Xg, Xu, Tg, Tu, Td, items, counts, members, svh_g, svh_u, suh_d, svh_d, xd, y, D, N, E,
-                     max_items, limit, pass, slots, shx, order);
+                     max_items, limit, pass, slots, shx, order, wts);
+}
+
+void rot_rows_fp8(const at::Tensor& x, int64_t x_stride, const at::Tensor& suh, at::Tensor out8, at::Tensor scales,
+                  int64_t rows, int64_t K) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.stride(1) == 1, "rot_rows_fp8: bf16 x");
+    check(suh, at::kHalf, "suh");
+    check(out8, at::kByte, "out8");
+    check(scales, at::kFloat, "scales");
+    c10::cuda::CUDAGuard guard(x.device());
+    exl3_rot_rows_fp8_cuda(x, x_stride, suh, out8, scales, rows, K);
+}
+
+void prompt_fp8(const at::Tensor& Xh8, const at::Tensor& xh_sc, const at::Tensor& Tg, const at::Tensor& Tu,
+                const at::Tensor& Td, const at::Tensor& items, const at::Tensor& counts, const at::Tensor& members,
+                const at::Tensor& svh_g, const at::Tensor& svh_u, const at::Tensor& suh_d, const at::Tensor& svh_d,
+                at::Tensor xd, at::Tensor xd_sc, at::Tensor y, int64_t D, int64_t N, int64_t E, int64_t max_items,
+                double limit, int64_t slots, bool down_fp8, c10::optional<at::Tensor> order,
+                c10::optional<at::Tensor> wts = c10::nullopt) {
+    const at::cuda::CUDAGuard guard(Xh8.device());
+    check(Xh8, at::kByte, "Xh8");
+    check(xh_sc, at::kFloat, "xh_sc");
+    for (auto* t : {&svh_g, &svh_u, &suh_d, &svh_d}) check(*t, at::kHalf, "prompt_fp8: fp16 scale");
+    for (auto* t : {&Tg, &Tu, &Td, &items, &counts, &members}) check(*t, at::kInt, "prompt_fp8: int32");
+    if (down_fp8) check(xd, at::kByte, "xd8"); else check(xd, at::kHalf, "xd");
+    check(xd_sc, at::kFloat, "xd_sc");
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && (y.scalar_type() == at::kFloat || y.scalar_type() == at::kBFloat16),
+                "prompt_fp8: y");
+    if (order.has_value()) check(*order, at::kInt, "prompt_fp8: order");
+    if (wts.has_value()) {
+        check(*wts, at::kFloat, "prompt_fp8: wts");
+        TORCH_CHECK(y.scalar_type() == at::kFloat, "prompt_fp8: fused combine requires fp32 y");
+    }
+    exl3_prompt_fp8_cuda(Xh8, xh_sc, Tg, Tu, Td, items, counts, members, svh_g, svh_u, suh_d, svh_d, xd, xd_sc, y, D,
+                         N, E, max_items, limit, slots, down_fp8, order, wts);
 }
 
 // Decode windows: the grouped kernel's sums; fuse 1 writes Y (down, its epilogue fused), 2 writes Xd
@@ -136,6 +182,8 @@ void dec(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& T0, const
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("grouped", &grouped);
     m.def("prompt", &prompt);
+    m.def("rot_rows_fp8", &rot_rows_fp8);
+    m.def("prompt_fp8", &prompt_fp8);
     m.def("rot_in", &rot_in);
     m.def("rot_rows", &rot_rows);
     m.def("gateup_epilogue", &gateup_epilogue);

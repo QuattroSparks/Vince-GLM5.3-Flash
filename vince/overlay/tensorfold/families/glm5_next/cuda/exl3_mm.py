@@ -87,7 +87,7 @@ def _ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_glm_exl3_v20pf1", sources=[str(here / "exl3.cpp"), str(here / "exl3.cu")],
+    return load(name="tensorfold_glm_exl3_v24", sources=[str(here / "exl3.cpp"), str(here / "exl3.cu")],
                 extra_cuda_cflags=["-O3"], verbose=False)
 
 
@@ -151,6 +151,17 @@ def prompt_pass() -> int:
     return value
 
 
+PF_FP8_MODE = int(os.environ.get("TF_GLM_EXL3_PF_FP8", "2"))
+
+
+def prompt_fp8_mode() -> int:
+    """TF_GLM_EXL3_PF_FP8: 2 (default) = zero-shuffle P-order e4m3 MMA on both gateup and down; 1 = gateup only;
+    0 = original fp16 MMA."""
+    if PF_FP8_MODE not in (0, 1, 2):
+        raise ValueError(f"TF_GLM_EXL3_PF_FP8 is 0, 1 or 2, not {PF_FP8_MODE}")
+    return PF_FP8_MODE
+
+
 def prompt_kernels() -> bool:
     """TF_GLM_EXL3_PROMPT (default on): prompt chunks run the Y^T = W^T X^T kernels on a 64-pair plan (one fp32
     chain a row: other bits than the decode kernels', independent of the chunking); 0: the decode kernels."""
@@ -192,17 +203,40 @@ class Scratch:
         self.rows, self.slots = rows, slots
         # a prompt plan's launch order (item_order): room for any plan of up to 1,024 experts in items of >= 16 pairs
         self.order = torch.zeros((P // 16 + 1024 if prompt else 1,), dtype=torch.int32, device=device)
+        self.xh8 = torch.empty((rows, dims), dtype=torch.uint8, device=device) if prompt else None
+        self.xh_sc = torch.empty((rows,), dtype=torch.float32, device=device) if prompt else None
+        self.xd8 = torch.empty((P, width), dtype=torch.uint8, device=device) if prompt else None
+        self.xd_sc = torch.empty((P, max(1, width // 128)), dtype=torch.float32, device=device) if prompt else None
 
 
 def routed(x: torch.Tensor, pick: torch.Tensor, plan: grouped.Plan, ex: Exl3Experts, s: Scratch, y: torch.Tensor,
-           R: int, limit: float) -> None:
-    """Y[row * slots + slot] (fp32) for rows 0..R-1's routed slots, from normed bf16 x and ``experts.route``'s plan."""
+           R: int, limit: float, *, fuse_out: torch.Tensor | None = None, wts: torch.Tensor | None = None,
+           pre_rot: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+    """Y[row * slots + slot] (fp32) for rows 0..R-1's routed slots, from normed bf16 x and ``experts.route``'s plan.
+    When ``fuse_out`` ([R, D] fp32, prefilled with shared expert) and ``wts`` ([R, slots] fp32) are passed on a prompt
+    window, prompt_down accumulates wts[p] * o directly into fuse_out via red.relaxed.gpu.global.add.v4.f32."""
 
     ext = _ext()
     slots, P = s.slots, s.rows * s.slots
     D, NI = ex.dims, ex.width
     if plan.tile in (64, 128):                       # a prompt window: the Y^T kernels, an item a pass
         shx = ex.shared_suh is not None and row_rotation()
+        max_it = grouped.max_items(R * slots, plan.experts, plan.tile)
+        out_y = fuse_out if (fuse_out is not None and wts is not None) else y
+        wts_opt = wts if (fuse_out is not None and wts is not None) else None
+        fp8_mode = prompt_fp8_mode() if (shx and plan.tile == 64 and s.xh8 is not None and D <= 4096 and D % 128 == 0
+                                         and NI % 128 == 0 and NI <= 1024 and x.stride(0) % 4 == 0) else 0
+        if fp8_mode in (1, 2):
+            if pre_rot is not None:
+                xh8, xh_sc = pre_rot
+            else:
+                ext.rot_rows_fp8(x, x.stride(0), ex.shared_suh, s.xh8, s.xh_sc, R, D)
+                xh8, xh_sc = s.xh8, s.xh_sc
+            ext.prompt_fp8(xh8, xh_sc, ex.gt, ex.ut, ex.dt, plan.items, plan.counts, plan.members, ex.svh_g,
+                           ex.svh_u, ex.suh_d, ex.svh_d, s.xd8 if fp8_mode == 2 else s.xd, s.xd_sc, out_y, D, NI,
+                           ex.count, max_it, float(limit), slots, fp8_mode == 2, s.order if item_order() else None,
+                           wts_opt)
+            return
         if shx:                                      # one rotated input a row, read by all its pairs' gate and up
             ext.rot_rows(x, x.stride(0), ex.shared_suh, s.xg, R, D)
             xg = xu = s.xg
@@ -210,9 +244,8 @@ def routed(x: torch.Tensor, pick: torch.Tensor, plan: grouped.Plan, ex: Exl3Expe
             ext.rot_in(x, x.stride(0), pick, ex.suh_g, ex.suh_u, s.xg, s.xu, R, D, slots)
             xg, xu = s.xg, s.xu
         ext.prompt(xg, xu, ex.gt, ex.ut, ex.dt, plan.items, plan.counts, plan.members, ex.svh_g, ex.svh_u,
-                   ex.suh_d, ex.svh_d, s.xd, y, D, NI, ex.count, grouped.max_items(R * slots, plan.experts,
-                                                                                   plan.tile), float(limit),
-                   plan.tile, slots, shx, s.order if item_order() else None)
+                   ex.suh_d, ex.svh_d, s.xd, out_y, D, NI, ex.count, max_it, float(limit),
+                   plan.tile, slots, shx, s.order if item_order() else None, wts_opt)
         return
     if plan.tile != grouped.TILE:
         raise ValueError("the EXL3 kernel takes items of 16 pairs")

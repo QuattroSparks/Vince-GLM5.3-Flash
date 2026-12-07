@@ -15,6 +15,8 @@ GS = 64                   # inputs per quantization group
 
 
 PF_W8 = (__import__("os").environ.get("TF_GLM_PF_W8", "0").strip() or "0") != "0"
+PF_CUBLAS_FP8 = (__import__("os").environ.get("TF_GLM_PF_CUBLAS_FP8", "1").strip() or "1") != "0"
+PF_MQ = (__import__("os").environ.get("TF_GLM_PF_MQ", "1").strip() or "1") != "0"
 
 
 @dataclass
@@ -30,13 +32,15 @@ class Q4:
     gs: int = GS
     w8: torch.Tensor | None = None
     w8_scales: torch.Tensor | None = None
+    w8_cb: torch.Tensor | None = None
+    w8_cb_scales: torch.Tensor | None = None
+    w8_cb_is_rot: bool = False
 
     def nbytes(self) -> int:
         ts = [self.weight, self.scales, self.biases]
-        if self.w8 is not None:
-            ts.append(self.w8)
-        if self.w8_scales is not None:
-            ts.append(self.w8_scales)
+        for t in (self.w8, self.w8_scales, self.w8_cb, self.w8_cb_scales):
+            if t is not None:
+                ts.append(t)
         return sum(t.numel() * t.element_size() for t in ts)
 
 
@@ -144,6 +148,12 @@ def group_sums(x: torch.Tensor, out: torch.Tensor | None = None, gs: int = GS) -
     kg = k // gs
     if out is None:
         out = torch.empty((m, kg), dtype=torch.float32, device=x.device)
+    if (gs == 64 and m <= 64 and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(1) == 1
+            and k % 64 == 0 and x.stride(0) % 2 == 0 and out.is_contiguous()
+            and __import__("os").environ.get("TF_GLM_GSUM_CU", "1") != "0"):
+        from . import glue as _glue
+        _glue._hc_ext().group_sums_f32(x, out, int(m), int(x.stride(0)), int(k))
+        return out
     if gs == 64:
         _group_sums[(m, triton.cdiv(kg, 16))](x, out, x.stride(0), K=k, GB=16, num_warps=2)
     else:
@@ -293,12 +303,28 @@ def make_dense_q4(weight: torch.Tensor) -> "Q4 | F8":
     w16 = weight.to(torch.bfloat16)
     q = quantize4_mse(w16)
     if PF_W8:
-        q.w8, q.w8_scales = shared.pack_w8(w16, q.gs)
+        if PF_CUBLAS_FP8 and w16.shape[0] % 16 == 0 and w16.shape[1] >= 1024 and w16.shape[1] % 64 == 0:
+            q.w8_cb, q.w8_cb_scales = shared.pack_w8_cb(w16)
+        else:
+            q.w8, q.w8_scales = shared.pack_w8(w16, q.gs)
     return q
 
 
 def stack_dense_q4(parts: list[torch.Tensor]) -> "Q4 | F8":
     return make_dense_q4(torch.cat([p.to(torch.bfloat16) for p in parts]))
+
+
+def stack_dense_q4_rot(parts: list[torch.Tensor], suh: torch.Tensor) -> "Q4 | F8":
+    w16 = torch.cat([p.to(torch.bfloat16) for p in parts])
+    if w16.shape[1] % 64 != 0:
+        return make_f8(w16)
+    q = quantize4_mse(w16)
+    if PF_W8 and PF_CUBLAS_FP8 and w16.shape[0] % 16 == 0 and w16.shape[1] % 128 == 0:
+        q.w8_cb, q.w8_cb_scales = shared.pack_w8_cb_rot(w16, suh)
+        q.w8_cb_is_rot = True
+    elif PF_W8:
+        q.w8, q.w8_scales = shared.pack_w8(w16, q.gs)
+    return q
 
 
 def stack_b16(parts: list[torch.Tensor]) -> B16:

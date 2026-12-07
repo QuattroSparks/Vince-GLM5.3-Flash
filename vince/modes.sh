@@ -12,7 +12,7 @@
 #                   every greedy reply
 #                   bit-identical to Mia's stock build
 #   stock           Mia's image and settings, unchanged
-VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v2.9}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
+VINCE_IMAGE=${VINCE_IMAGE:-tensorfold-glm53:vince-v3.0}   # Mia's tensorfold-glm53:v0.6.0 + vince/overlay (vince/build-image.sh)
 ENGINE=python                         # Mia's TensorFold v0.6.0 Python engine: the engine vince/overlay modifies
 case "${VINCE_MODE:-fast}" in
   fast|exact)
@@ -26,7 +26,15 @@ case "${VINCE_MODE:-fast}" in
     # v2.8: TensorFold's switch for DFlash2's 4-bit copies: least-squares ranges, not min / max. Its deeper drafts
     # land more often (prose 93.9 -> 95.0 tok/s, story 74.3 -> 74.6, code 99.6 -> 100.0); drafts only propose, so
     # no reply changes (fast and exact alike)
-    export TF_GLM_DRAFT_QUANT=mse
+    export TF_GLM_DRAFT_QUANT="${TF_GLM_DRAFT_QUANT:-mse}"
+    # v3.0 (2026-12-07): decode PDL + BF16-wire 3-slot RoCE + EXL3 nc4 + L2 prefetch + responsive streaming
+    export TF_GLM_PDL="${TF_GLM_PDL:-1}"                   # Programmatic Dependent Launch (RoCE, HC, QMM, KDA, EXL3)
+    export TF_GLM_EXL3_LOADS="${TF_GLM_EXL3_LOADS:-nc4}"   # 4-step ahead ld.global.nc EXL3 decode trellis loads
+    export TF_GLM_EXL3_DEC_ORDER="${TF_GLM_EXL3_DEC_ORDER:-2}" # EXL3 decode CTA launch order
+    export TF_GLM_L2PF_MB="${TF_GLM_L2PF_MB:-16}"          # 16 MiB/site decode L2 weight prefetch + DFlash2 DraftPrefetch
+    export TF_GLM_KVB="${TF_GLM_KVB:-fp8}"                 # FP8 KV/indexer cache
+    DRAFT_POLICY="${DRAFT_POLICY:-fnc7:0.25}"              # balanced DFlash2 stop rule (~100 tok/s prose, fast omp turns)
+    STREAM_SMOOTH="${STREAM_SMOOTH:-0}"                    # stream rounds immediately (no 400 ms playout buffer)
     # v2.4: heat bands, TensorFold's TF_HEAT_HIGH / TF_HEAT_LOW for this engine; no reply changes (fast and exact alike)
     export TF_GLM_HEAT_HIGH="${TF_GLM_HEAT_HIGH:-78}"   # the head holds a prompt's next chunk while its GPU reads above
     export TF_GLM_HEAT_LOW="${TF_GLM_HEAT_LOW:-72}"     #   78 C, until 72 C or less; decode is never held (since v2.8 the
@@ -49,10 +57,11 @@ case "${VINCE_MODE:-fast}" in
                                            # 8192 is the next best: -2% at 32k)
       export TF_GLM_PF_KQ=1           # before a KDA layer each rank quantizes only its own rows and ships the FP8 bytes
       export TF_GLM_PF_XCHG_BCAST=1   # a row broadcast staged once, not once a peer
-      export TF_GLM_PF_FILL_WHOLE=1   # a site's partial filled in one call
+      export TF_GLM_PF_FILL_WHOLE="${TF_GLM_PF_FILL_WHOLE:-0}" # v3.0: overlapped per-slice combine (+194 tok/s at 32k)
       # v2.3: short prompts; replies still identical to v1's fast mode
       export TF_GLM_PF_TAIL_MERGE=1   # a prompt's last 1-63 rows run in the chunk before them (no forward of their own)
-      export TF_GLM_PROMPT_MICROBATCH_MIN_ROWS=960   # Mia's setting: chunks from 1,920 rows run in two halves (was 4,096)
+      export TF_GLM_PROMPT_MICROBATCH_MIN_ROWS="${TF_GLM_PROMPT_MICROBATCH_MIN_ROWS:-2048}" # v3.0: avoid doubling MoE weight reads on 2k-4k chunks (-45 ms at 4.5k; same-bits)
+      export TF_GLM_PF_SPLIT_MIN="${TF_GLM_PF_SPLIT_MIN:-256}"                              # v3.0: skip row-split RoCE on tiny 64-255 tok cached turns (-14 ms at 80 tok; same-bits)
       export TF_GLM_PF_BALANCE=1      # a prompt longer than a chunk in equal chunks, not full ones and a short last one
       # v2.4: 32-row verify windows, TensorFold 1.2.6's width (#2257) on this engine; replies identical
       export TF_GLM_MAX_ROWS=32       # a reply that repeats text it has seen (a file rewrite) takes up to 31 copied
@@ -82,9 +91,15 @@ case "${VINCE_MODE:-fast}" in
       # gather_sum_bf16) and 3-stage Tensor-Core chunked KDA.
       # Set TF_GLM_KDA_TC=0 for bit-exact v2.8 replies.
       export TF_GLM_KDA_TC="${TF_GLM_KDA_TC:-1}"
-      # Opt-in (OFF by default): TF_GLM_PF_W8=1 uses BF16-sourced FP8 W8A8 dense prefill weights (+4-6% prefill,
-      # ~2.5 GiB more VRAM/rank; off by default so prefill & decode share identical Q4 dense weights).
-      export TF_GLM_PF_W8="${TF_GLM_PF_W8:-0}"
+      # v3.0 (2026-12-07): Blackwell cuBLASLt split-N FP8 dense prefill + MoE own-row Hadamard FP8 broadcast (PF_MQ)
+      # + race-free EXL3 FP8 prefill + pushbuffer-flushed 3-slot cut-through RoCE ring (5,000+ tok/s prefill, ~100 prose c1).
+      export TF_GLM_PF_W8="${TF_GLM_PF_W8:-1}"
+      export TF_GLM_PF_CUBLAS_FP8="${TF_GLM_PF_CUBLAS_FP8:-1}"
+      export TF_GLM_PF_MQ="${TF_GLM_PF_MQ:-1}"
+      export TF_GLM_EXL3_PF_FP8="${TF_GLM_EXL3_PF_FP8:-2}"
+      export TF_GLM_PF_FUSE_COMBINE="${TF_GLM_PF_FUSE_COMBINE:-0}"
+      export TF_GLM_PF_XCHG_FLUSH="${TF_GLM_PF_XCHG_FLUSH:-1}"
+      export TF_GLM_PF8_TILE="${TF_GLM_PF8_TILE:-1}"
       # exact mode keeps v1's settings: the same-bits prefill switches are not re-verified there yet (PART16 and ZC
       # only act on bf16 partials)
     fi

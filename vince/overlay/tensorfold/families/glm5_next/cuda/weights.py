@@ -370,8 +370,12 @@ def load(model_dir: str | Path, *, rank: int, world: int = 2, device: str = "cud
         return DSAW(proj, t(p + "q_a_layernorm.weight"), t(p + "kv_a_layernorm.weight"), q4(p + "q_b_proj"),
                     kv_k, kv_v, q4(p + "o_proj"), HL, ix, absorb)
 
-    def mlp(p: str) -> MLPW:
-        gu = stack([p + "gate_proj", p + "up_proj"])
+    def mlp(p: str, suh: torch.Tensor | None = None) -> MLPW:
+        if exl3 and suh is not None and dense_kind() == "q4":
+            from .qmm import stack_dense_q4_rot
+            gu = stack_dense_q4_rot([t(p + "gate_proj.weight"), t(p + "up_proj.weight")], suh)
+        else:
+            gu = stack([p + "gate_proj", p + "up_proj"])
         return MLPW(gu, q4(p + "down_proj"), gu.n // 2)
 
     def expert_names(i: int) -> list[str]:
@@ -417,7 +421,11 @@ def load(model_dir: str | Path, *, rank: int, world: int = 2, device: str = "cud
         router = t(p + "gate.weight", torch.bfloat16).contiguous()
         bias = t(p + "gate.e_score_correction_bias", torch.float32).contiguous()
         if exl3:
-            return MoEW(router, bias, moe_exl3(p), mlp(p + "shared_experts."))
+            from . import exl3_mm as _exl3_mm, qmm as _qmm
+            ex = moe_exl3(p)
+            use_mq = (_qmm.PF_W8 and _qmm.PF_CUBLAS_FP8 and _qmm.PF_MQ and ex.shared_suh is not None
+                      and _exl3_mm.prompt_fp8_mode() in (1, 2))
+            return MoEW(router, bias, ex, mlp(p + "shared_experts.", suh=ex.shared_suh if use_mq else None))
         parts = {}
         for proj in ("gate_proj", "up_proj", "down_proj"):
             ws, ss, bs = [], [], []

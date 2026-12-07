@@ -15,13 +15,13 @@ patches). A git detail, so nobody is misled by a name: she keeps that setup on a
 that branch also carries her newer Zig engine, and there is no separate Python branch. The fork starts at her
 commit `697d8e9` there, and runs and changes the Python engine only; the Zig engine is never started. On top comes one
 more image layer: her checkpoint, her engine and patches and her scripts are used as they are (two small edits to her
-scripts are listed in `NOTICE`), and the layer changes 48 TensorFold files so that a long prompt is read **about
-70-85% faster** than her build reads it on the same four Sparks. It is for people who already run, or want to run,
+scripts are listed in `NOTICE`), and the layer changes 53 TensorFold files so that a long prompt is read **over
+2x faster** than her build reads it on the same four Sparks. It is for people who already run, or want to run,
 Mia's four-Spark ring and send it long prompts: agents, documents, code bases.
 
 | | Mia's stock build | This recipe, `exact` mode | This recipe, `fast` mode (default) |
 |---|---:|---:|---:|
-| Prefill, 32k-token prompt | 2,412 tok/s | 2,842 tok/s | **4,182 tok/s** |
+| Prefill, 32k-token prompt | 2,412 tok/s | 2,842 tok/s | **4,983 tok/s** raw (**5,097–5,117** sparkDash) |
 | Replies | the reference | bit-identical to stock | not bit-identical; quality-checked |
 
 Since v2.4 (2026-11-11) the layer also carries three GLM changes adapted from upstream TensorFold 1.2.6: verify
@@ -41,7 +41,7 @@ speed. The tool-call parser takes three cases it missed
 ([v2.7](#v27-a-start-in-half-the-time-and-prompts-that-arrive-while-the-server-is-busy),
 [v2.8](#v28-a-start-under-two-minutes-and-where-the-time-goes)).
 
-v2.9 (2026-11-30, the current image) upgrades both prefill and decode kernels on top of v2.8: Mia's `0078` `exl3p`
+v2.9 (2026-11-30) upgrades both prefill and decode kernels on top of v2.8: Mia's `0078` `exl3p`
 prompt kernels + vectorized `rot_rows`, single-pass CUDA FP8 activation quantization (`qmm_quantize_rows`), zero-copy
 DFlash2 tap passing, fused RoCE `gather_hc_post` + `gather_sum_bf16`, vectorized `float4` KDA state, and a 3-stage
 all-48-SM Tensor-Core chunked KDA kernel (`TF_GLM_KDA_TC=1`, 2.05x faster KDA; set `TF_GLM_KDA_TC=0` for bit-exact
@@ -51,6 +51,19 @@ decode prose **76.0–76.3 tok/s** (sparkDash prose **104.5 tok/s**, +12.2%), co
 (+4.0% / +7.0 tok/s), boot in **107–109 s**, with **19/19 recall**, **40/40 think**, **8/8 live tool checks**,
 **195k needle correct**, and **5/5 concurrent & beside-writer identical** (`vince/results/checks-v2.9-gate.txt`).
 An opt-in BF16-sourced W8A8 dense prefill mode (`TF_GLM_PF_W8=1`, off by default) adds another +4–6% prefill.
+
+**v3.0 (2026-12-07, the current image)** pushes sustained prefill past **5,000 tok/s** across 8k–64k and single-stream
+sparkDash prose decode to **~100 tok/s** (`101.6` w/ `fnc7:0.30`) at the 2,200 MHz GPU cap: Blackwell cuBLASLt split-N
+FP8 dense prefill (`TF_GLM_PF_W8=1`, `TF_GLM_PF_CUBLAS_FP8=1`, bypassing Blackwell's 3x cliff above `N=4096` with 3x
+lower weight error than W4A8), MoE own-row Hadamard FP8 broadcast (`TF_GLM_PF_MQ=1`, -50% MoE RoCE traffic), race-free
+EXL3 FP8 prompt kernels (`TF_GLM_EXL3_PF_FP8=2`), pushbuffer-flushed 3-slot cut-through RoCE ring (`TF_GLM_PF_XCHG_FLUSH=1`,
+`TF_GLM_PF_FILL_WHOLE=0`), BF16-wire 3-slot decode RoCE + single-block polling + 7 PDL CUDA kernels (`TF_GLM_PDL=1`),
+decode memory tuning (`TF_GLM_L2PF_MB=16`, `TF_GLM_EXL3_LOADS=nc4`, `TF_GLM_EXL3_DEC_ORDER=2`, `TF_GLM_KVB=fp8`), and
+interactive responsiveness tuning (`DRAFT_POLICY=fnc7:0.25`, `STREAM_SMOOTH=0`, `TF_GLM_PROMPT_MICROBATCH_MIN_ROWS=2048`,
+`TF_GLM_PF_SPLIT_MIN=256`). Full gate: **15/15 bit-exact**, **19/19 recall**, **40/40 think**, **8/8 live tool checks**,
+**195k needle correct in 40.5 s**, and sparkDash QualityBench **97.3% QA (146/150)** / **99.0% arith (198/200)** /
+**100% track (10/10)** (`vince/results/checks-v3.0-gate.txt`). See [`docs/agent-setup.md`](docs/agent-setup.md) for the
+concise recipe + `omp` harness runbook.
 
 Everything underneath is documented by Mia in [`README-Mia.md`](README-Mia.md): the ring's cabling and addresses, the
 KV pool, vision, the API, every setting. Whose work each part is: [Credits](#credits) and
@@ -71,8 +84,8 @@ KV pool, vision, the API, every setting. Whose work each part is: [Credits](#cre
   and noise; Mia's README states the same 2,200 MHz cap for her two-Spark measurements. Without the caps your numbers will
   differ.
 - Docker with the NVIDIA container runtime, `rsync`, and the disk Mia's recipe needs on every Spark (~205 GB:
-  [`README-Mia.md`, "Requirements"](README-Mia.md#requirements)). This recipe's image layer adds little: 27 source
-  files.
+  [`README-Mia.md`, "Requirements"](README-Mia.md#requirements)). This recipe's image layer adds little: 53 TensorFold source
+  files and 1 launcher wrapper.
 
 ## Quick start
 
@@ -103,7 +116,7 @@ DRY_RUN=1 ./start-vince.sh    # run the checks and print every rank's docker com
 ```
 
 `start-vince.sh` checks `scripts/local.sh`, the mode, ssh to the three workers and the image
-`tensorfold-glm53:vince-v2.5` on all four Sparks; where the image is missing, `vince/build-image.sh` builds it from
+`tensorfold-glm53:vince-v3.0` on all four Sparks; where the image is missing, `vince/build-image.sh` builds it from
 Mia's `tensorfold-glm53:v0.6.0` plus `vince/overlay`. Then it hands over to Mia's `start-tp4-switchless.sh`, which
 checks the weights on every Spark, the ring, the port and the memory, starts the four ranks and waits for the first
 reply. The first start on a new image also compiles its CUDA kernels. Exit codes: 0 serving, 2 settings, 3 a worker
@@ -120,14 +133,14 @@ token.
 
 ### Prefill
 
-| Prompt | Mia's stock | `exact` mode | `fast` mode, v2.2 | **`fast` mode, v2.3 (default)** |
-|---|---:|---:|---:|---:|
-| 8k tokens | 2,098 tok/s | 2,627 (+25%) | 3,762 (+79%) | **3,877 (+85%)** |
-| 16k | 2,322 | 2,818 (+21%) | 3,832 (+65%) | **3,980 (+71%)** |
-| 32k | 2,412 | 2,842 (+18%) | 3,999 (+66%) | **4,088 (+69%)** |
-| 64k | | | 3,973 | **4,087** |
-| 128k | | | 3,984 | **4,020** |
-| 195k needle (`tools/needle.py`) | | correct, 68.0 s | correct, 48.7 s | not re-run |
+| Prompt | Mia's stock | `exact` mode | `fast` mode, v2.3 | `fast` mode, v2.9 | **`fast` mode, v3.0 (default)** |
+|---|---:|---:|---:|---:|---:|
+| 8k tokens | 2,098 tok/s | 2,627 (+25%) | 3,877 (+85%) | 3,979 (+90%) | **4,552–4,623 raw** (**5,023–5,027** sparkDash, +117–140%) |
+| 16k | 2,322 | 2,818 (+21%) | 3,980 (+71%) | 4,100 (+77%) | **4,788–4,800 raw** (**5,012–5,015** sparkDash, +106–116%) |
+| 32k | 2,412 | 2,842 (+18%) | 4,088 (+69%) | 4,182 (+73%) | **4,967–4,983 raw** (**5,097–5,118** sparkDash, +106–112%) |
+| 64k | | | 4,087 | 4,242 (sD) | **5,004–5,009 raw** (**5,053–5,057** sparkDash) |
+| 128k | | | 4,020 | | |
+| 195k needle (`tools/needle.py`) | | correct, 68.0 s | not re-run | correct, 47.4 s | **correct, 40.5 s** |
 
 - **Fast mode, v2.3:** 2026-11-10 evening, all four GPUs at the 2,200 MHz cap (2,184-2,190 MHz read), median of 5
   runs a size ([`checks-v2.3-gate.txt`](vince/results/checks-v2.3-gate.txt), `prefill-v2.3-*.json`). The 8k and 16k
@@ -144,6 +157,22 @@ token.
   sparkDash on her ring ([`README-Mia.md`, "4 Sparks"](README-Mia.md#4-sparks-experimental)). The stock column above
   is her build on this cluster with this recipe's tool, so that all the columns share one yardstick; the two tools
   were not reconciled here.
+
+**v3.0 measured with sparkDash** (2026-12-07, cold prompts `cached=0` at 8k, 16k, 32k and 64k tokens, 2,200 MHz GPU clock cap):
+
+![v3.0 sparkDash prefill at 8k, 16k, 32k and 64k tokens](docs/img/v3.0-sparkdash-prefill.png)
+
+| Prompt | Tokens | First token | sparkDash prefill, tok/s | Raw TTFT rate, tok/s |
+|---|---:|---:|---:|---:|
+| 8k | 8,215 | 1.76 s | **5,023.4** | 4,668 |
+| 16k | 16,408 | 3.40 s | **5,011.6** | 4,826 |
+| 32k | 32,793 | 6.53 s | **5,117.5** | **5,022** |
+| 64k | 65,559 | 13.09 s | **5,057.3** | **5,008** |
+
+A second sparkDash run after adding the v3.0 short/medium-prompt tuning (`TF_GLM_PROMPT_MICROBATCH_MIN_ROWS=2048`,
+`TF_GLM_PF_SPLIT_MIN=256`, `cached=0`, `overhead=127.3 ms`) read **5,027.0 / 5,015.3 / 5,096.5 / 5,052.8 tok/s**
+across 8k / 16k / 32k / 64k (`1.76 s / 3.40 s / 6.56 s / 13.10 s`), and `./vince/check.sh` (`bench_prefill.py`)
+read **4,983 tok/s** raw at 32k (`4,967` median in [`prefill-v3.0.json`](vince/results/prefill-v3.0.json)).
 
 **v2.9 measured with sparkDash** (2026-12-01, cold prompts at 8k, 16k, 32k and 64k tokens, 2,200 MHz GPU clock cap):
 
@@ -221,6 +250,12 @@ In exact mode every greedy reply is bit-identical to Mia's stock build. In fast 
 once are identical to the same replies run alone. v2, v2.1, v2.2, v2.3, v2.4 and v2.5 leave fast mode's replies as v1's were (five fixed
 greedy replies, alone and all at once, after every step; v2.3 also on 25 short prompts), which is why the suite was not run again for them.
 
+**v3.0 full quality gate** (2026-12-07, [`checks-v3.0-gate.txt`](vince/results/checks-v3.0-gate.txt),
+[`quality-v3.0.json`](vince/results/quality-v3.0.json)): **19/19** long-context code-word recalls, **40/40**
+arithmetic with thinking on, **15/15** bit-exact greedy checks (solo, 5-way concurrent, and beside a writing
+stream), **8/8** `toolcheck_live.py` checks (whole & streamed), **195k needle correct in 40.5 s**, and sparkDash
+QualityBench **97.3% QA (146/150)**, **99.0% arithmetic (198/200)**, **100% tracking (10/10)**.
+
 ### Decode
 
 One request, measured 2026-11-10 on v2.1 (6 runs each, median and range; `vince/tools/rep.py`,
@@ -246,6 +281,17 @@ round counts are the same in every column. On sparkDash's prompts at two request
 in all (`decode-v2.1-both-yardsticks.json`). Mia's published four-Spark table reads 95.2 prose / 138.6 code at one
 request and 133.2 / 185.1 at two; on her protocol this cluster's v1 build read 87.2 / 148.5 at one
 (`decode-v1-live-both-yardsticks.json`), so at one request prose is below her table here, with or without this recipe.
+
+**v3.0 on sparkDash's decode bench** (2026-12-07, Prose, 512 tokens a stream, temperature 0.7, top_k=20, thinking on, `DRAFT_POLICY=fnc7:0.25`, `STREAM_SMOOTH=0`, 1 & 4 concurrent streams):
+
+![v3.0 sparkDash decode, prose at 1 and 4 streams](docs/img/v3.0-sparkdash-decode.png)
+
+| Workload / Load | Aggregate tok/s | Per-stream tok/s |
+|---|---:|---:|
+| Prose ×1 (`fnc7:0.25` / `fnc7:0.30`) | **99.9** *(101.6)* | **99.9** *(101.6)* |
+| Prose ×4 | **176.7** | **44.9** |
+| Code ×1 | **110.7** | **110.7** |
+| Structured ×1 | **156.8** | **156.8** |
 
 **v2.9 on sparkDash's decode bench** (2026-12-01, Prose, 400 tokens a stream, temperature 0.7, thinking on, 1 / 4 / 8 concurrent streams):
 
@@ -297,12 +343,16 @@ prompt's halves) do not speed up. Since v2.7 only short prompts share a chunk an
 on the lone prompt's path ([v2.7](#v27-a-start-in-half-the-time-and-prompts-that-arrive-while-the-server-is-busy)).
 The same bench on 2026-11-16, v2.5 and v2.8 the same day:
 
-| c | prefill, v2.5 | prefill, v2.8 | decode, v2.5 | decode, v2.8 |
-|---:|---:|---:|---:|---:|
-| 1 | 3,866 | 3,859 | 67.4 | 66.5 |
-| 2 | 3,061 | 3,895 | 100.7 | 100.0 |
-| 4 | 3,085 | 3,889 | 138.5 | 137.0 |
-| 8 | 3,097 | 3,894 | 176.4 | 176.1 |
+| c | prefill, v2.5 | prefill, v2.8 | **prefill, v3.0** | decode, v2.5 | decode, v2.8 | **decode, v3.0** |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3,866 | 3,859 | **4,599** | 67.4 | 66.5 | **75.2** |
+| 2 | 3,061 | 3,895 | **4,639** | 100.7 | 100.0 | **105.8** |
+| 4 | 3,085 | 3,889 | **4,479** | 138.5 | 137.0 | **135.6** |
+| 8 | 3,097 | 3,894 | **4,471** | 176.4 | 176.1 | **187.0** |
+
+v3.0 also pushes a 32k cold prompt arriving beside an active writing stream to **3,271 tok/s** while the writing
+stream sustains **23.2 tok/s** (longest pause 67 ms; [`concurrency-v3.0.json`](vince/results/concurrency-v3.0.json),
+[`checks-v3.0-gate.txt`](vince/results/checks-v3.0-gate.txt)).
 
 ## Optional: speech-to-text for a voice chat
 
@@ -315,8 +365,8 @@ Spark's memory: [`vince/extras/parakeet/README.md`](vince/extras/parakeet/README
 
 | `VINCE_MODE=` | Image | What is on | Replies |
 |---|---|---|---|
-| `fast` (default) | `vince-v2.5` | v2.4's 32-row verify windows and heat bands, the RoCE ring exchange, 12,288-row prompt chunks, four prompt-precision switches, the eight same-bits prefill switches of v2 and v2.2, v2.3's three short-prompt settings, the two decode switches | **not bit-identical to Mia's stock build** |
-| `exact` | `vince-v2.5` | v2.4's heat bands, the RoCE ring exchange, 6,144-row prompt chunks, the two decode switches | bit-identical to stock |
+| `fast` (default) | `vince-v3.0` | All v3.0 kernels & tuning: Blackwell split-N FP8 dense prefill (`TF_GLM_PF_W8=1`, `TF_GLM_PF_CUBLAS_FP8=1`), MoE Hadamard FP8 broadcast (`TF_GLM_PF_MQ=1`), race-free EXL3 FP8 (`TF_GLM_EXL3_PF_FP8=2`), 3-slot cut-through RoCE ring + flush, 3-stage TC KDA, BF16-wire decode RoCE + single-block polling + 7 PDL kernels (`TF_GLM_PDL=1`), 16 MiB decode L2 prefetch, `nc4` loads, CTA order 2, `DRAFT_POLICY=fnc7:0.25`, `STREAM_SMOOTH=0`, heat bands | **not bit-identical to Mia's stock build** |
+| `exact` | `vince-v3.0` | Heat bands, the RoCE ring exchange, 6,144-row prompt chunks, and bit-exact decode switches (`TF_GLM_KDA_TC=0`, no FP8 prompt rounding) | bit-identical to stock |
 | `stock` | Mia's `v0.6.0` | nothing: Mia's build and settings | the reference |
 
 **Fast mode's replies are not bit-identical to Mia's stock build.** Four switches (`TF_GLM_PF_FP8`,
@@ -679,10 +729,12 @@ whole installation and on the rules you work under, and on checking the model's 
 - `start-vince.sh`, `stop-vince.sh`: start and stop.
 - `vince/local.sh.example`: the template of `scripts/local.sh`, your setup's values (not in git).
 - `vince/modes.sh`: the three modes and every switch they set. `.env`: two of Mia's settings, on.
-- `vince/overlay/`: what the image adds to Mia's: 48 changed or new TensorFold files and a launcher wrapper that can trace
+- `vince/overlay/`: what the image adds to Mia's: 53 changed or new TensorFold files and a launcher wrapper that can trace
   rank 0 with `TF_GLM_PF_NSYS=1`. Sources only, no compiled files.
-- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v2.9` on the four Sparks.
-- `vince/glm53-vince-v2.9.patch`: the same changes as a diff against the TensorFold package in Mia's image.
+- `vince/build-image.sh`: builds `tensorfold-glm53:vince-v3.0` on the four Sparks.
+- `vince/glm53-vince-v3.0.patch`: the same changes as a diff against the TensorFold package in Mia's image.
+- `docs/agent-setup.md`: concise setup runbook for the v3.0 recipe and `omp` client harness.
+- `docs/img/v3.0-sparkdash-{prefill,decode}.png`: sparkDash v3.0 prefill (8k–64k) and decode (x1/x4 prose) screenshots.
 - `vince/check.sh`, `vince/tools/`: the checks and benchmarks (`bench2.py`, `ttft_scan.py` and `thermal.py` are the guarded ones
   v2.3 was measured with), plus `switches.sh` (the runtime switch file of the experiments), `editbench.py` (replies that repeat a file) and `deepheat.py` (long prompts back to back, with the head's temperature). `dbench.py` and `rep.py` read sparkDash's code prompts from a
   [sparkDash](https://github.com/MiaAI-Lab/sparkDash) checkout (`SPARKDASH_DIR`, default `~/sparkDash`).
@@ -697,7 +749,7 @@ whole installation and on the rules you work under, and on checking the model's 
 - `vince/CREDITS.md`: whose work this builds on, and what is new here.
 - `README-Mia.md`, `CREDITS.md`, `NOTICE`, `LICENSE`, `patches/`, `scripts/`, `zig/`, `docs/`, `tests/`, `tools/` and
   the other start scripts: Mia's recipe, unchanged but for what `NOTICE` lists in the section added at its end (one
-  line in `start.sh`, one in `scripts/config.sh`, three screenshots in `docs/img`).
+  line in `start.sh`, one in `scripts/config.sh`, screenshots in `docs/img` and `docs/agent-setup.md`).
 - `CHANGELOG.md`: this recipe's versions on top, then Mia's.
 
 ## License
@@ -733,10 +785,16 @@ This recipe is a small layer on other people's work, and it exists because they 
   patch `0078` `exl3p`, whose K12 loop follows **Aevonix's** `patches/aevonix/0073`), and the
   **[flash-linear-attention](https://github.com/fla-org/flash-linear-attention)** authors (the chunked WY KDA
   algorithm behind v2.9's 3-stage Tensor-Core KDA kernel).
+- **Christopher Owen** ([dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)) and **Pico
+  (Patrick Moorhead)** ([pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)) again for v3.0: Programmatic
+  Dependent Launch (PDL) patterns, `pdl_early_loads.py` SASS audit discipline, single-block L2-epoch PCIe flag polling,
+  3-slot cut-through RoCE ring ideas, and decode ring optimizations.
+- **Jay Leaton** (`nc4` EXL3 trellis prefetch), **Lukasz Raczylo** (`TF_GLM_EXL3_DEC_ORDER=2` decode CTA launch order),
+  and **Robert Wojciechowski** (spill tier & TensorFold patches) — all running in v3.0.
 - **Z.ai** (GLM-5.3-Flash), **turboderp** (EXL3 and exllamav3), **IncoAI** and **Z Lab** (the DFlash2 drafter and its
   architecture).
 
 The full table, with where each piece is used here, its source and its licence, and the list of what is new in this
 fork, is in [`vince/CREDITS.md`](vince/CREDITS.md). The engineering was done with
-[Claude Code](https://claude.com/claude-code) (Anthropic) for v1-v2.8 and Google Antigravity for v2.9, under Vince's
-direction.
+[Claude Code](https://claude.com/claude-code) (Anthropic) for v1–v2.8 and Google Antigravity for v2.9–v3.0, under
+Vince's direction.

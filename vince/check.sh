@@ -10,7 +10,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); T=$ROOT/vince/tools; R=$ROOT/vince/results
 OUT=${OUT:-$HOME/.cache/vince-glm53-check/$(date +%Y%m%d-%H%M%S)}; mkdir -p "$OUT"
-ref=$R/replies-v2.9.json; [[ "${TF_GLM_KDA_TC:-1}" != 0 ]] || ref=$R/replies-default.json; [[ "${VINCE_MODE:-fast}" == fast ]] || ref=$R/replies-stock.json
+ref=$R/replies-v3.0.json; [[ "${TF_GLM_KDA_TC:-1}" != 0 ]] || ref=$R/replies-default.json; [[ "${VINCE_MODE:-fast}" == fast ]] || ref=$R/replies-stock.json
 "$T/switches.sh" no_reuse=1 >/dev/null; trap '"$T/switches.sh" >/dev/null' EXIT
 cd "$T"
 echo "== same bits vs $(basename "$ref")";      python3 ref_test.py check "$ref" | tail -1

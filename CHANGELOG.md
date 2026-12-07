@@ -1,5 +1,46 @@
 # Changelog
 
+## Vince GLM5.3 Flash v3.0 (2026-12-07): 5,000+ tok/s prefill & ~100 tok/s sparkDash prose decode
+
+Image `tensorfold-glm53:vince-v3.0` (overlay label `f17bea74210d`). Built on Mia's `tensorfold-glm53:v0.6.0`,
+TensorFold / b12x RoCEnante, and custom Blackwell SM121 CUDA kernels.
+
+- **Prefill upgrades (sparkDash 8k–64k: 4,313 / 4,289 / 4,279 / 4,242 -> 5,027 / 5,015 / 5,097 / 5,053 tok/s, +16.5–19.1%)**:
+  - **Blackwell cuBLASLt split-N FP8 dense prefill** (`qmm_prefill8.cu`, `qmm.cpp`, `cuda/kernels/qmm.py` `tensorfold_qmm_v6`,
+    `glm5_next/cuda/qmm.py`, `forward.py`, `hcsplit.py`, `TF_GLM_PF_W8=1`, `TF_GLM_PF_CUBLAS_FP8=1`): single-pass CUDA
+    row-major FP8 activation quantization (`qmm_quantize_rows_rm_cuda`) + `torch._scaled_mm` with automatic `N <= 4096`
+    strided column splitting to avoid Blackwell's 3x cuBLASLt throughput cliff above `N=4096` (`171–180` vs `55–69 TFLOPS`),
+    3x lower quantization error than W4A8, and exact `f32=True` tail parity.
+  - **MoE own-row Hadamard FP8 broadcast (`TF_GLM_PF_MQ=1`)** (`cuda/kernels/qmm.py`, `weights.py`, `exl3_mm.py`, `hcsplit.py`,
+    `microbatch.py`, `forward.py`): pre-rotates MoE `shared_experts.gu` by `(W / suh) @ block_diag(H_128)` + `perm16`;
+    each rank rotates only its own 1/4 rows on the side stream and broadcasts 6.4 MB FP8 instead of 12.7 MB BF16 (-50%
+    MoE RoCE wire traffic), feeding both routed EXL3 FP8 experts and `shared.gu` directly.
+  - **Race-free EXL3 FP8 prompt kernels (`TF_GLM_EXL3_PF_FP8=2`)** (`exl3.cu`, `exl3_mm.py` `tensorfold_glm_exl3_v24`):
+    fixed shared-memory `cp.async` race in `prompt_mainloop_fp8` / `prompt_mainloop_fp8_rs` (moved `cp_async_wait` +
+    `__syncthreads()` before issuing the next stage load), keeping `TF_GLM_PF_FUSE_COMBINE=0` for 15/15 bit-exact determinism.
+  - **Overlapped RoCE ring cut-through + pushbuffer flush** (`pf_xchg_proxy.c` ABI 1008, `pf_xchg.cu`, `pf_xchg.py`
+    `tensorfold_glm_pf_xchg_v7`, `TF_GLM_PF_XCHG_FLUSH=1`, `TF_GLM_PF_FILL_WHOLE=0`): 3-slot ring + 8 sub-stripe cut-through,
+    pre-allocated `cudaEventDisableTiming` pushbuffer flush, and `fill_whole=0` to overlap `_combine_sy` with RoCE (+194 tok/s at 32k).
+- **Decode upgrades (sparkDash prose c1: 90.6 -> 99.9 tok/s [101.6 w/ `fnc7:0.30`], +10.3–12.1%; prose c4: 176.7 agg; code c1: 110.7; structured c1: 156.8)**:
+  - **BF16-wire RoCE ring + PDL CUDA kernels** (`roce_proxy.c` ABI 7, `roce.cu` `tensorfold_roce_v3`, `hc.cu` `tensorfold_glm_hc_v5`,
+    `qmm.cu`, `kda.cu` `tensorfold_glm_kda_v3`, `exl3.cu`, `TF_GLM_PDL=1`): single-block polling 3-slot BF16-wire decode RoCE,
+    7 PDL-enabled HC/norm/SwiGLU/dconv/router CUDA kernels, and `dec_tune.py` proxy core pinning (cores 17–19).
+  - **Decode memory & interactive responsiveness tuning (100% same-bits)**: `TF_GLM_L2PF_MB=16` (excluding prefill-only `w8_cb`
+    from decode L2 prefetch) + DFlash2 `DraftPrefetch`, `TF_GLM_EXL3_LOADS=nc4`, `TF_GLM_EXL3_DEC_ORDER=2`, `TF_GLM_KVB=fp8`,
+    `TF_GLM_DRAFT_QUANT=mse`, `DRAFT_POLICY=fnc7:0.25`, `STREAM_SMOOTH=0`, `TF_GLM_PROMPT_MICROBATCH_MIN_ROWS=2048`,
+    and `TF_GLM_PF_SPLIT_MIN=256`.
+- **Gate & Benchmarks (at the 2,200 MHz GPU cap, `vince/results/checks-v3.0-gate.txt`, `replies-v3.0.json`, `quality-v3.0.json`, `prefill-v3.0.json`, `concurrency-v3.0.json`)**:
+  - Boot time: **105.1–106.9 s**; drafter timings: `v1=15.55 .. v8=31.80 ms`, `block=2.06 ms`, `taps8=0.35 ms`.
+  - sparkDash PrefillBench (`docs/img/v3.0-sparkdash-prefill.png`, cold `cached=0`): 8k **5,027.0**, 16k **5,015.3**, 32k **5,096.5** (5,117.5 peak / 4,998–5,019 raw), 64k **5,052.8 tok/s** (5,004–5,009 raw).
+  - sparkDash DecodeBench (`docs/img/v3.0-sparkdash-decode.png`, T=0.7, think=True, top_k=20): prose c1 **99.9 tok/s** (`101.6` w/ `fnc7:0.30`), prose c4 **176.7 tok/s** aggregate (**44.9** per stream), code c1 **110.7**, structured c1 **156.8**.
+  - sparkDash QualityBench: `qa` **146/150 (97.3%)**, `follow` **33/40 (84.6% scored / 82.5% budgeted)**, `arith` **198/200 (99.0% / 99.8% grade)**, `track` **10/10 (100%)**.
+  - `bench_prefill --seed 777` (raw TTFT): 8k **4,552**, 16k **4,788**, 32k **4,983 tok/s** (v2.9: 3,979 / 4,100 / 4,182).
+  - `conc_bench`: prefill c1/c2/c4/c8 **4,599 / 4,639 / 4,479 / 4,471**; decode c1/c2/c4/c8 **75.2 / 105.8 / 135.6 / 187.0 tok/s**.
+  - `mixed.py` (32k beside writer): **3,271 tok/s** prefill, writer **23.2 tok/s** during / **76.0** after.
+  - Determinism & accuracy: **15/15 bit-exact** (`ref_test` 5/5, `conc_test` 5/5, `mixsame` 5/5), **recall 19/19**,
+    **think 40/40**, **arith 16/60** (v2.9: 15/60), **toolcheck_live 8/8 PASS**, **195k needle CORRECT** in **40.46 s** (4,815 tok/s).
+- **Agent setup runbook**: added [`docs/agent-setup.md`](docs/agent-setup.md) covering recipe deployment and `omp` harness setup.
+
 ## Vince GLM5.3 Flash v2.9 (2026-11-30): prefill + decode kernel upgrades and 3-stage Tensor-Core chunked KDA
 
 Image `tensorfold-glm53:vince-v2.9` (overlay label `9754a63e21bf`). Built on Mia's AI Lab's recipe, Mia's `0078` `exl3p`

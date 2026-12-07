@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Vince GLM5.3 Flash: build this recipe's image tensorfold-glm53:vince-v2.9 on the four Sparks = Mia's
-# tensorfold-glm53:v0.6.0 plus vince/overlay (the changed TensorFold files, as sources: no compiled .pyc files),
-# labelled with the overlay's own hash, so its compiled kernels get their own folder under ~/.cache/tensorfold-glm53
-# and never mix with another build's.
+# tensorfold-glm53:v0.6.0 plus vince/overlay (the changed TensorFold files: the sources of the build measured on
+# 2026-11-10, ~/glm-prefill-work/src tag vince-v2.8 = dcdd349 (v2.7 = 22940c5 plus the drafter's load and the heat band beside a reply), without
+# compiled .pyc files), labelled with the overlay's
+# own hash, so its compiled kernels get their own folder under ~/.cache/tensorfold-glm53 and never mix with another
+# build's. (v1, 2026-11-08: tensorfold-glm53:vince-v1, label f2dc974b7908, this repository's commit c89bf38.)
 #   ./vince/build-image.sh           build where it is missing or different (a no-op when all four have it)
 #   ./vince/build-image.sh --force   rebuild on all four
 #   ./vince/build-image.sh --check   only report; exit 1 if a Spark lacks it
 # TAG=... and ONLY="local user@host" override the tag and the Sparks.
-# Needs Mia's image on each Spark (if missing: VINCE_MODE=stock ./start-vince.sh pulls or builds it on all four,
-# through Mia's scripts/prepare.sh).
+# Needs Mia's image on each Spark (if missing: VINCE_MODE=stock scripts/prepare.sh pulls or builds it).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-MODE=build; case "${1:-}" in --force) MODE=force ;; --check) MODE=check ;; "") ;;
-  -h|--help|help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 0 ;; *) echo "usage: $0 [--force|--check]" >&2; exit 2 ;; esac
-[[ -f "$ROOT/scripts/local.sh" ]] || { echo "scripts/local.sh is missing: cp vince/local.sh.example scripts/local.sh and fill it in" >&2; exit 2; }
-TAG=${TAG:-tensorfold-glm53:vince-v2.9}
+MODE=build; case "${1:-}" in --force) MODE=force ;; --check) MODE=check ;; "") ;; *) echo "usage: $0 [--force|--check]" >&2; exit 2 ;; esac
+TAG=${TAG:-tensorfold-glm53:vince-v3.0}
 BASE=${BASE:-tensorfold-glm53:v0.6.0}
 read -r -a WORKERS <<<"$(cd "$ROOT" && bash -c 'source scripts/local.sh >/dev/null 2>&1; echo "$WORKER $WORKER2 $WORKER3"')"
 NODES=(local "${WORKERS[@]}"); [[ -z "${ONLY:-}" ]] || read -r -a NODES <<<"$ONLY"   # ONLY="local" builds here only
@@ -34,10 +33,9 @@ COPY extra/bin/tensorfold /usr/local/bin/tensorfold
 LABEL tf.patches=$LABEL tf.pf.base=$BASE
 EOF
 
-# kernel caches to start this build's from, the first that exists: those of the development builds this recipe was
-# measured on (they exist only on the author's Sparks), else Mia's image's own
-SEEDS=${SEEDS:-dadf8d0f7efa d66a001fc237 90e14f29ea76 10ad9c1018df f0e955050f72 9416aa451117 830adf78a9af fc21336e5bbd 10294884a520 f2dc974b7908}
-# The build client sometimes never returns on a worker although the image is tagged: it is bounded (BUILD_TIMEOUT,
+# kernel caches to start this build's from, the first that exists: the measured dev build's, v1's, Mia's
+SEEDS=${SEEDS:-8280e0837046 9754a63e21bf 4a1d9231116d dadf8d0f7efa fdf4e9cd8930 e280a605791f d66a001fc237 e08f18f1ac9c 90e14f29ea76 10ad9c1018df f0e955050f72 9416aa451117 830adf78a9af fc21336e5bbd 10294884a520 f2dc974b7908}
+# The build client sometimes never returns on f902 / fa61 although the image is tagged: it is bounded (BUILD_TIMEOUT,
 # 180 s) and the image's label decides whether the build worked.
 build() {   # <node>: build there, then seed its kernel cache (unchanged kernels need no recompiling)
   local n=$1 have base_label
@@ -45,7 +43,7 @@ build() {   # <node>: build there, then seed its kernel cache (unchanged kernels
   if [[ $MODE != force && $have == "$LABEL" ]]; then echo "$n: $TAG ok (label $LABEL)"; return 0; fi
   if [[ $MODE == check ]]; then echo "$n: $TAG ${have:+has label $have, not $LABEL}${have:-missing}"; return 1; fi
   base_label=$(label_of "$n" "$BASE")
-  [[ -n $base_label ]] || { echo "$n: Mia's $BASE is missing (VINCE_MODE=stock ./start-vince.sh prepares all four Sparks)"; return 1; }
+  [[ -n $base_label ]] || { echo "$n: Mia's $BASE is missing (VINCE_MODE=stock scripts/prepare.sh)"; return 1; }
   local remote_ctx=.cache/vince-glm53-build
   if [[ $n != local ]]; then
     "${SSH[@]}" "$n" "rm -rf ~/$remote_ctx && mkdir -p ~/$remote_ctx"

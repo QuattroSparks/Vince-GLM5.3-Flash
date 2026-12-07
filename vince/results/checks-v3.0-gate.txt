@@ -1,0 +1,51 @@
+== same bits vs replies-v3.0.json
+ALL IDENTICAL
+== concurrent == solo
+CONCURRENT == SOLO
+== beside a writer == solo
+BESIDE A WRITER == SOLO
+== decode, one request (saved v2.9: prose 76.0 / code 99.5 tok/s whole request; v2.8 74.8 / 99.9; v2.7 73.5 / 98.3)
+decode prose: median 74.2 tok/s (73.9, 74.6, 74.2)
+decode code: median 100.0 tok/s (99.7, 100.0, 100.0)
+== prefill (saved at the 2,200 MHz cap: v2.9 3,979 / 4,100 / 4,182 tok/s; v2.8 3,898 / 4,016 / 4,130; exact 2,627 / 2,818 / 2,842)
+size 32768: prompt_tokens 32925 cached 0 ttft 6.622s -> 4,972 tok/s
+size 32768: prompt_tokens 32936 cached 0 ttft 6.635s -> 4,964 tok/s
+size 32768: prompt_tokens 32958 cached 0 ttft 6.636s -> 4,967 tok/s
+== size 32768: median 4,967 tok/s (min 4,964, max 4,972)
+== quality (saved: think 40/40, recall 19/19, no-think arith 15/60)
+recall: 19/19 correct
+think: 40/40 correct
+flips: 46 of 79 replies differ from the reference
+== concurrency
+prefill c1: 8025 prompt tokens in 1.74 s = 4,599 tok/s aggregate
+prefill c2: 16049 prompt tokens in 3.46 s = 4,639 tok/s aggregate
+prefill c4: 32103 prompt tokens in 7.17 s = 4,479 tok/s aggregate
+prefill c8: 64203 prompt tokens in 14.36 s = 4,471 tok/s aggregate
+decode  c1: 256 tokens in 3.40 s = 75.2 tok/s aggregate
+decode  c2: 512 tokens in 4.84 s = 105.8 tok/s aggregate
+decode  c4: 1024 tokens in 7.55 s = 135.6 tok/s aggregate
+decode  c8: 2048 tokens in 10.95 s = 187.0 tok/s aggregate
+== cold prompts at once, 2 / 4 / 8 of 8k (saved v2.7: 3,871 / 3,871 / 3,878 tok/s; v2.5: 3,244 / 3,066 / 3,097)
+c2 x 8192: 16526 prompt tokens in 3.58 s = 4,619 tok/s aggregate
+c4 x 8192: 33057 prompt tokens in 9.43 s = 3,507 tok/s aggregate
+c8 x 8192: 66129 prompt tokens in 16.01 s = 4,130 tok/s aggregate
+== a 32k prompt beside a reply being written (saved v2.7: 2,832 tok/s, the reply at 19 tok/s; v2.5: 2,238 and 11)
+B 32958 tokens: prefill 10.08 s = 3,271 tok/s beside a writing stream | A chunks/s (about tokens): before 72.3, during 23.2 (234 in 10.1 s, longest pause 67 ms), after 76.0
+== 195k needle
+vince-check: needle 194851 tok, prefill 40.4636 s, total 44.3 s, answer 'violet-harbor-7291': CORRECT
+results in /tmp/v30-gate-out
+PASS offered call [whole]
+PASS untyped parameter is an object, not a string of JSON [whole]
+PASS untyped tags is an array [whole]
+PASS a call after prose that quotes the opener is the call [whole]
+note unoffered tool, other tools offered [whole]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+note no tools sent [whole]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+note tool_choice "none" [whole]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+PASS offered call [streamed]
+PASS untyped parameter is an object, not a string of JSON [streamed]
+PASS untyped tags is an array [streamed]
+PASS a call after prose that quotes the opener is the call [streamed]
+note unoffered tool, other tools offered [streamed]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+note no tools sent [streamed]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+note tool_choice "none" [streamed]: {"content": "<tool_call>session_search<arg_key>query</arg_key><arg_value>harbor</arg_value></tool_call>", "calls": [], "finish": "stop"}
+8 passed, 0 failed

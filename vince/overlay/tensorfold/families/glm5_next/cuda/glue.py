@@ -74,9 +74,15 @@ def _rmsnorm(X, x_stride, W, OUT, o_stride, XS, eps, D: tl.constexpr, BLOCK: tl.
 
 def rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float, out: torch.Tensor, xs: torch.Tensor | None = None):
     rows, d = x.shape
-    block = triton.next_power_of_2(d)
     if out.stride(-1) != 1:
         raise ValueError("rmsnorm: rows of out must be contiguous")
+    if (__import__("os").environ.get("TF_GLM_RMSNORM_CU", "1") != "0" and rows <= 64 and d % 64 == 0 and d <= 8192
+            and x.is_cuda and x.dtype == torch.bfloat16 and out.dtype == torch.bfloat16 and x.stride(-1) == 1
+            and x.stride(0) % 8 == 0 and out.stride(0) % 8 == 0 and w.is_contiguous()
+            and (xs is None or xs.is_contiguous())):
+        _hc_ext().rmsnorm_pdl(x, w, out, xs, int(rows), int(x.stride(0)), int(out.stride(0)), int(d), float(eps))
+        return out
+    block = triton.next_power_of_2(d)
     _rmsnorm[(rows,)](x, x.stride(0), w, out, out.stride(0), xs if xs is not None else out, eps, D=d, BLOCK=block,
                       SUMS=xs is not None, num_warps=4 if block <= 2048 else 8)
     return out
@@ -199,7 +205,7 @@ def _hc_ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_glm_hc_v2", sources=[str(here / "hc.cpp"), str(here / "hc.cu")],
+    return load(name="tensorfold_glm_hc_v5", sources=[str(here / "hc.cpp"), str(here / "hc.cu")],
                 extra_cuda_cflags=["-O3"], verbose=False)
 
 
@@ -220,8 +226,14 @@ def hc_pre(x: torch.Tensor, fn: torch.Tensor, base: torch.Tensor, scale: torch.T
         _hc_ext().hc_partial(x, fn, part, rows)                  # _hc_partial's bits on 48 blocks a row
     else:
         _hc_partial[(rows, HC_BLOCKS)](x, fn, part, WIDE=wide, NB=HC_BLOCKS, SUB=128, num_warps=4)
-    _hc_finish[(rows,)](x, part, base, scale, norm_w, out, xs, post, comb, eps, hc_eps, D=d, S=s, NB=HC_BLOCKS,
-                        ITERS=iters, BLOCK=d, num_warps=8)
+    if (__import__("os").environ.get("TF_GLM_HC_FINISH_CU", "1") != "0" and d == 4096 and s == 4 and HC_BLOCKS == 16
+            and x.is_contiguous() and part.is_contiguous() and out.is_contiguous() and xs.is_contiguous()
+            and post.is_contiguous() and comb.is_contiguous()):
+        _hc_ext().hc_finish(x, part, base, scale, norm_w, out, xs, post, comb, float(eps), float(hc_eps), int(iters),
+                            int(rows))
+    else:
+        _hc_finish[(rows,)](x, part, base, scale, norm_w, out, xs, post, comb, eps, hc_eps, D=d, S=s, NB=HC_BLOCKS,
+                            ITERS=iters, BLOCK=d, num_warps=8)
 
 
 @triton.jit
@@ -431,6 +443,11 @@ def _swiglu(GU, OUT, XS, LIMIT, W: tl.constexpr, BLOCK: tl.constexpr):
 
 def swiglu(gu: torch.Tensor, out: torch.Tensor, xs: torch.Tensor, limit: float) -> None:
     rows, w = out.shape
+    if (__import__("os").environ.get("TF_GLM_SWIGLU_CU", "1") != "0" and rows <= 64 and w % 64 == 0
+            and gu.is_cuda and gu.dtype == torch.bfloat16 and gu.is_contiguous() and out.is_contiguous()
+            and xs.is_contiguous()):
+        _hc_ext().swiglu_pdl(gu, out, xs, int(rows), int(w), float(limit))
+        return
     block = math.gcd(512, w)             # 512 for every width of the model; narrower widths (tests) get all columns
     if block < 64:
         raise ValueError(f"swiglu: width {w} is not a multiple of 64")
@@ -551,6 +568,25 @@ def select(logits: torch.Tensor, bias: torch.Tensor, pick: torch.Tensor, wts: to
                    SLOTP=triton.next_power_of_2(top_k + 1), NORM=norm, num_warps=4)
 
 
+def router_select(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, mlog: torch.Tensor, pick: torch.Tensor,
+                  wts: torch.Tensor, top_k: int, experts: int, scale: float, norm: bool) -> None:
+    """Fused router + top-k: on decode rows with ks>1 and NE=256, skips mlog round-trip via PDL CUDA router_sum_topk."""
+
+    m, d = x.shape
+    ks = ROUTER_KS
+    if (__import__("os").environ.get("TF_GLM_ROUTER_CU", "1") != "0" and m <= 32 and ks > 1 and experts == 256
+            and top_k <= 16 and d % (ks * 64) == 0 and pick.is_contiguous() and wts.is_contiguous()
+            and bias.is_contiguous()):
+        bm = 16 if m <= 16 else 32
+        part = torch.empty((ks, m, experts), dtype=torch.float32, device=x.device)
+        _router_part[(triton.cdiv(m, bm), triton.cdiv(experts, 32), ks)](
+            x, w, part, m, x.stride(0), D=d, NE=experts, BM=bm, BLOCK_E=32, BK=64, KS=ks, num_warps=4, num_stages=3)
+        _hc_ext().router_sum_topk(part, bias, pick, wts, int(m), int(ks), float(scale), int(top_k), bool(norm))
+        return
+    router(x, w, mlog)
+    select(mlog, bias, pick, wts, top_k, experts, scale, norm)
+
+
 @triton.jit
 def _combine(Y, WTS, OUT, D: tl.constexpr, SLOTS: tl.constexpr, BLOCK: tl.constexpr):
     """A rank's fp32 MoE share: w_k y_k summed in slot order, shared expert last with weight 1; y is bf16 in prefill."""
@@ -596,6 +632,10 @@ def combine_shared(y: torch.Tensor, sy: torch.Tensor, wts: torch.Tensor, out: to
     if y.dtype not in (torch.float32, torch.bfloat16) or sy.dtype != torch.float32 or not (y.is_contiguous() and
                                                                                           sy.is_contiguous()):
         raise ValueError("combine_shared: contiguous fp32 (or bf16, TF_GLM_PF_EY16) expert rows, fp32 shared rows")
+    if (__import__("os").environ.get("TF_GLM_COMBINE_CU", "1") != "0" and y.dtype == torch.float32
+            and out.dtype == torch.float32 and d % 1024 == 0 and wts.is_contiguous() and out.is_contiguous()):
+        _hc_ext().combine_sy_f32(y, sy, wts, out, int(rows), int(d), int(wts.shape[1]))
+        return
     block = min(1024, d)
     _combine_sy[(rows, d // block)](y, sy, wts, out, D=d, SLOTS=wts.shape[1], BLOCK=block,
                                     OUT16=out.dtype == torch.bfloat16, num_warps=4)

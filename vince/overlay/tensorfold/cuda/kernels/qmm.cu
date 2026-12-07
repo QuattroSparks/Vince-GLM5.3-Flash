@@ -6,12 +6,23 @@
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <stdlib.h>
 
 #include "qmm_frag.cuh"
 
 namespace {
 
 using namespace qmm_frag;
+
+static bool qmm_pdl_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("TF_GLM_PDL");
+        v = (!e || !*e || e[0] != '0') ? 1 : 0;
+    }
+    return v != 0;
+}
+
 
 // Tile shapes: BM rows by BN columns a block, WM x WN warps, each warp (BM / WM) x (BN / WN).
 template <int GS, int BM, int BN, int WM, int WN, int STAGES>
@@ -32,7 +43,7 @@ struct Tile {
 
 template <int GS, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool PIPE = false>
 __global__ void __launch_bounds__(WM * WN * 32) qmm_kernel(
-        const __nv_bfloat16* __restrict__ x, const float* __restrict__ xs, const uint32_t* __restrict__ w,
+        const __nv_bfloat16* x, const float* xs, const uint32_t* __restrict__ w,
         const __nv_bfloat16* __restrict__ scales, const __nv_bfloat16* __restrict__ biases,
         void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx, int group) {
     using T = Tile<GS, BM, BN, WM, WN, STAGES>;
@@ -44,37 +55,41 @@ __global__ void __launch_bounds__(WM * WN * 32) qmm_kernel(
     const int m0 = at.x, n0 = at.y, slice = blockIdx.z, g0 = slice * per;
 
     auto stage = [&](int s) { return buf + s * T::STAGE; };
-    // one group's inputs, weights, scales, biases and input sums into stage s
-    auto load = [&](int s, int g, int m0) {
+    // one group's inputs (what & 1) and/or static weights/scales/biases (what & 2) into stage s
+    auto load = [&](int s, int g, int m0, int what = 3) {
         unsigned char* p = stage(s);
-        for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
-            const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
-            const int row = min(m0 + r, M - 1);
-            cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + static_cast<size_t>(row) * ldx + g * GS + ch * 8,
-                  m0 + r < M);
+        if (what & 1) {
+            for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
+                const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
+                const int row = min(m0 + r, M - 1);
+                cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + static_cast<size_t>(row) * ldx + g * GS + ch * 8,
+                      m0 + r < M);
+            }
+            float* px = reinterpret_cast<float*>(p + T::X + T::W + 2 * T::S);
+            for (int r = tid; r < BM; r += T::THREADS)
+                cp4(px + r, xs + static_cast<size_t>(min(m0 + r, M - 1)) * KG + g);
         }
-        unsigned char* pw = p + T::X;
-        constexpr int TILE_BYTES = 64 * GS / 2;           // one stored 64-column tile's group block
-        for (int c = tid; c < T::W / 16; c += T::THREADS) {
-            if constexpr (BN >= 64) {
-                const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
-                const size_t tile = static_cast<size_t>(n0 / 64 + t) * KG + g;
-                cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + tile * TILE_BYTES + off * 16);
-            } else {                                      // part of a stored tile: its n8 tiles are contiguous
-                const size_t tile = static_cast<size_t>(n0 / 64) * KG + g;
-                cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + tile * TILE_BYTES + (n0 % 64) * GS / 2 +
-                                  c * 16);
+        if (what & 2) {
+            unsigned char* pw = p + T::X;
+            constexpr int TILE_BYTES = 64 * GS / 2;           // one stored 64-column tile's group block
+            for (int c = tid; c < T::W / 16; c += T::THREADS) {
+                if constexpr (BN >= 64) {
+                    const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
+                    const size_t tile = static_cast<size_t>(n0 / 64 + t) * KG + g;
+                    cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + tile * TILE_BYTES + off * 16);
+                } else {                                      // part of a stored tile: its n8 tiles are contiguous
+                    const size_t tile = static_cast<size_t>(n0 / 64) * KG + g;
+                    cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + tile * TILE_BYTES + (n0 % 64) * GS / 2 +
+                                      c * 16);
+                }
+            }
+            unsigned char* ps = pw + T::W;
+            for (int c = tid; c < 2 * (T::S / 16); c += T::THREADS) {
+                const int which = c / (T::S / 16), off = c % (T::S / 16);
+                const __nv_bfloat16* src = (which ? biases : scales) + static_cast<size_t>(g) * npad + n0 + off * 8;
+                cp16(ps + which * T::S + off * 16, src);
             }
         }
-        unsigned char* ps = pw + T::W;
-        for (int c = tid; c < 2 * (T::S / 16); c += T::THREADS) {
-            const int which = c / (T::S / 16), off = c % (T::S / 16);
-            const __nv_bfloat16* src = (which ? biases : scales) + static_cast<size_t>(g) * npad + n0 + off * 8;
-            cp16(ps + which * T::S + off * 16, src);
-        }
-        float* px = reinterpret_cast<float*>(ps + 2 * T::S);
-        for (int r = tid; r < BM; r += T::THREADS)
-            cp4(px + r, xs + static_cast<size_t>(min(m0 + r, M - 1)) * KG + g);
     };
 
     {
@@ -98,9 +113,15 @@ __global__ void __launch_bounds__(WM * WN * 32) qmm_kernel(
                                                                                        acc_[i][j][e]));
         };
         float dp[T::MT][T::NT][4], sp[T::NT][2], bp[T::NT][2], xp[T::MT][2];
+        grid_launch();
 #pragma unroll
         for (int s = 0; s < STAGES - 1; ++s) {
-            if (s < per) load(s, g0 + s, m0);
+            if (s < per) load(s, g0 + s, m0, 2);
+        }
+        grid_wait();
+#pragma unroll
+        for (int s = 0; s < STAGES - 1; ++s) {
+            if (s < per) load(s, g0 + s, m0, 1);
             commit();
         }
         for (int it = 0; it < per; ++it) {
@@ -243,7 +264,9 @@ __global__ void __launch_bounds__(WM * WN * 32) qmm_kernel(
 
 // The K slices' partial sums added in slice order, then rounded once.
 template <bool F32>
-__global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__ out, long long total, int SK) {
+__global__ void reduce_kernel(const float* part, void* __restrict__ out, long long total, int SK) {
+    grid_launch();
+    grid_wait();
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
     float acc = part[i];
@@ -271,14 +294,23 @@ void launch(const at::Tensor& x, const at::Tensor& xs, const at::Tensor& w, cons
     config.blockDim = dim3(T::THREADS);
     config.dynamicSmemBytes = T::SMEM;
     config.stream = at::cuda::getCurrentCUDAStream();
-    cudaLaunchAttribute attr[1];
+    cudaLaunchAttribute attr[2];
+    int nattr = 0;
     if (CLUSTER) {
-        attr[0].id = cudaLaunchAttributeClusterDimension;
-        attr[0].val.clusterDim.x = 1;   // a tile's K slices share blockIdx.x
-        attr[0].val.clusterDim.y = 1;
-        attr[0].val.clusterDim.z = SK;
+        attr[nattr].id = cudaLaunchAttributeClusterDimension;
+        attr[nattr].val.clusterDim.x = 1;   // a tile's K slices share blockIdx.x
+        attr[nattr].val.clusterDim.y = 1;
+        attr[nattr].val.clusterDim.z = SK;
+        ++nattr;
+    }
+    if (qmm_pdl_enabled()) {
+        attr[nattr].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[nattr].val.programmaticStreamSerializationAllowed = 1;
+        ++nattr;
+    }
+    if (nattr > 0) {
         config.attrs = attr;
-        config.numAttrs = 1;
+        config.numAttrs = nattr;
     }
     C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel,
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), xs.data_ptr<float>(),
@@ -328,6 +360,27 @@ void dispatch_cfg(int cfg, const at::Tensor& x, const at::Tensor& xs, const at::
     }
 }
 
+template <bool F32>
+static void launch_reduce(const float* part, void* out, long long total, int SK, cudaStream_t stream) {
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    if (qmm_pdl_enabled()) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(blocks);
+        cfg.blockDim = dim3(threads);
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, reduce_kernel<F32>, part, out, total, SK));
+    } else {
+        reduce_kernel<F32><<<blocks, threads, 0, stream>>>(part, out, total, SK);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
 } // namespace
 
 // Clusters hold up to 8 K slices (the portable size) from sm_90; more, unreduced slices or older GPUs use the buffer.
@@ -347,12 +400,9 @@ void qmm_cfg_cuda(const at::Tensor& x, const at::Tensor& xs, const at::Tensor& w
            else dispatch_cfg<false, false>(cfg, x, xs, w, scales, biases, out, part, N, SK); }
     if (SK > 1 && !cluster) {
         const long long total = static_cast<long long>(M) * N;
-        const int threads = 256;
-        const int blocks = static_cast<int>((total + threads - 1) / threads);
         auto stream = at::cuda::getCurrentCUDAStream();
-        if (f32) reduce_kernel<true><<<blocks, threads, 0, stream>>>(part.data_ptr<float>(), out.data_ptr(), total, SK);
-        else reduce_kernel<false><<<blocks, threads, 0, stream>>>(part.data_ptr<float>(), out.data_ptr(), total, SK);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (f32) launch_reduce<true>(part.data_ptr<float>(), out.data_ptr(), total, SK, stream);
+        else launch_reduce<false>(part.data_ptr<float>(), out.data_ptr(), total, SK, stream);
     }
 }
 
@@ -372,11 +422,8 @@ void qmm_cuda(const at::Tensor& x, const at::Tensor& xs, const at::Tensor& w, co
 #undef GO
     if (SK > 1 && reduce && !cluster) {
         const long long total = static_cast<long long>(M) * N;
-        const int threads = 256;
-        const int blocks = static_cast<int>((total + threads - 1) / threads);
         auto stream = at::cuda::getCurrentCUDAStream();
-        if (f32) reduce_kernel<true><<<blocks, threads, 0, stream>>>(part.data_ptr<float>(), out.data_ptr(), total, SK);
-        else reduce_kernel<false><<<blocks, threads, 0, stream>>>(part.data_ptr<float>(), out.data_ptr(), total, SK);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (f32) launch_reduce<true>(part.data_ptr<float>(), out.data_ptr(), total, SK, stream);
+        else launch_reduce<false>(part.data_ptr<float>(), out.data_ptr(), total, SK, stream);
     }
 }

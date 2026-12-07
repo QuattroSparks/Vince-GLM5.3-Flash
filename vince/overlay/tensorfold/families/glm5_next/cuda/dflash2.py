@@ -166,9 +166,15 @@ def _dconv(x: torch.Tensor, dyn: torch.Tensor, base: torch.Tensor, branch: int, 
            residual: torch.Tensor | None = None, seg: int = 0) -> torch.Tensor:
     rows, d = x.shape
     x = x.contiguous()
+    dyn_c = dyn.contiguous()
     out = torch.empty_like(x)
+    if (__import__("os").environ.get("TF_GLM_DCONV_CU", "1") != "0" and x.is_cuda and x.dtype == torch.bfloat16
+            and d % 2 == 0 and group_size >= 2 and (residual is None or residual.is_contiguous())):
+        glue._hc_ext().dconv_pdl(x, dyn_c, base, residual, out, int(rows), int(d), int(d // group_size),
+                                 int(group_size), int(branch), int(seg))
+        return out
     block = 1024
-    _dconv_kernel[(rows, triton.cdiv(d, block))](x, dyn.contiguous(), base, residual if residual is not None else x,
+    _dconv_kernel[(rows, triton.cdiv(d, block))](x, dyn_c, base, residual if residual is not None else x,
                                                  out, D=d, G=d // group_size, GS=group_size, BRANCH=branch,
                                                  HAS_RES=residual is not None, BLOCK=block, SEG=seg, num_warps=4)
     return out
@@ -343,6 +349,12 @@ class Drafter:
         self.block_graph = None
         self.tap_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.tap_rows = min(max(self.block, int(tap_rows)), self.tap_in.shape[0])
+        self.dpf = None
+        if __import__("os").environ.get("TF_GLM_DFLASH_L2PF", "1") != "0":
+            from . import l2pf as _l2pf
+            _l2s = _l2pf.Settings.from_env()
+            if _l2s.on:
+                self.dpf = _l2pf.DraftPrefetch(self, _l2s)
 
     def nbytes(self) -> int:
         total = sum(q.nbytes() for L in self.layers for q in (L.a_kp, L.m_kp, L.qkv, L.kv, L.o, L.gu, L.down))
@@ -381,10 +393,13 @@ class Drafter:
         glue.rmsnorm(x, weight, self.eps, out, xs)
         return out, xs
 
-    def _row(self, x: torch.Tensor, q: qmm.Q4, xs: torch.Tensor | None = None) -> torch.Tensor:
+    def _row(self, x: torch.Tensor, q: qmm.Q4, xs: torch.Tensor | None = None, *,
+             pf_site: tuple[int, str] | None = None) -> torch.Tensor:
         """A projection whose input is split over the ranks: fp32 partials added in rank order, then bf16."""
 
         part = _mm(x.contiguous(), q, xs, f32=True)
+        if pf_site is not None and self.dpf is not None:
+            self.dpf.site(*pf_site)
         if self.world == 1 or self.w.comm is None:
             return part.to(torch.bfloat16)
         if hasattr(self.w.comm, "all_gather_sum_bf16") and (__import__("os").environ.get("TF_GLM_ROCE_FUSE", "1") != "0"):
@@ -408,17 +423,19 @@ class Drafter:
         self.kc[i].index_copy_(1, idx, k)
         self.vc[i].index_copy_(1, idx, v)
         out = torch.empty((rows, self.heads * self.hd), dtype=torch.bfloat16, device=self.dev)
+        if self.dpf is not None:
+            self.dpf.site(i, "o")
         _dattn_kernel[(self.kvh,)](q, self.kc[i], self.vc[i], out, self.pos_dev, self.window, self.hd ** -0.5,
                                    N=rows, G=self.heads // self.kvh, NH=self.heads, HD=self.hd, CAP=self.cap, BK=64,
                                    CAUSAL=self.causal, RING=bool(self.ring), num_warps=4)
-        x = _dconv(self._row(out, L.o), dyn, L.a_base, 1, self.gs, x)
+        x = _dconv(self._row(out, L.o, pf_site=(i, "a")), dyn, L.a_base, 1, self.gs, x)
         normed, xs = self._norm(x, L.post_norm)
         dyn = _mm(normed, L.m_kp, xs)
         gu = _mm(_dconv(normed, dyn, L.m_base, 0, self.gs), L.gu)
         act = torch.empty((rows, self.inter), dtype=torch.bfloat16, device=self.dev)
         axs = torch.empty((rows, self.inter // 64), dtype=torch.float32, device=self.dev)
         glue.swiglu(gu, act, axs, NO_LIMIT)
-        return _dconv(self._row(act, L.down, axs), dyn, L.m_base, 1, self.gs, x)
+        return _dconv(self._row(act, L.down, axs, pf_site=(i, "f")), dyn, L.m_base, 1, self.gs, x)
 
     # -- the context --------------------------------------------------------------------------------------------
     def _taps_compute(self, n: int) -> None:
@@ -473,6 +490,8 @@ class Drafter:
         else:
             self.cand[:self.cand_n].copy_(packed.view(-1))
         self.proj.copy_(F.linear(h, self.hproj).float())
+        if self.dpf is not None:
+            self.dpf.join()
 
     @torch.no_grad()
     def capture(self) -> None:

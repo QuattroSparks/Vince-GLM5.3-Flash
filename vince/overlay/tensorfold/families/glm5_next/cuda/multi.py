@@ -34,6 +34,8 @@ Multi-stream mode drafts with DFlash2 only: MTP policies are remapped to DFlash2
 
 from __future__ import annotations
 
+_ACTIVE_SCHED = None
+
 import hashlib
 import json
 import os
@@ -628,6 +630,8 @@ class MultiDecoder:
         self.requeue: list[Stream] = []                  # rank 0: streams given back to the scheduler's queue
         self.eos = tuple(self.w.cfg.eos)
         self.dflash_code = encode_policy(DFLASH_POLICY)
+        global _ACTIVE_SCHED
+        _ACTIVE_SCHED = self
         if self.fill_budget:
             self.fill_costs = self._time_prompt_layers()
 
@@ -935,10 +939,14 @@ class MultiDecoder:
         s.count = max(1, min(int(s.count), g.limit - len(prompt)))
         if self._need(len(prompt)) > self.pool.rows:
             raise ValueError(f"a prompt of {len(prompt)} tokens does not fit the {self.pool.rows}-token pool")
+        from . import pf_switches
+        pf_switches.refresh()
         info = getattr(s, "glm", None) or {}
         draft = bool(s.draft) and not g.serial_only
-        code = multi_code(info.get("code") or [0, 0, 0, 0], self.drafts is not None and draft,
-                          self.dflash_code) if draft else [0, 0, 0, 0]
+        ov = getattr(self, "dflash_override", None)
+        code = (list(ov) if (ov is not None and self.drafts is not None and draft) else
+                multi_code(info.get("code") or [0, 0, 0, 0], self.drafts is not None and draft,
+                           self.dflash_code)) if draft else [0, 0, 0, 0]
         positions: list[int] = []
         feed = None
         key = prompt

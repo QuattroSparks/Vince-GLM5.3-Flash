@@ -89,6 +89,7 @@ PF_SI = int(os.environ.get("TF_GLM_PF_SI", "0").strip() or 0)
 # layer's projection would make) and ships the e4m3 bytes, group sums and row scales instead of the bf16 rows: no
 # rank quantizes the others' rows, and that site's row exchange carries half the bytes (``quanted`` tells kda_front)
 PF_KQ = os.environ.get("TF_GLM_PF_KQ", "0").strip() == "1"
+PF_MQ = (os.environ.get("TF_GLM_PF_MQ", "1").strip() or "1") != "0"
 # pf switch split_min (2026-11-10, same bits; every rank alike: flip only while idle): prompt chunks of fewer rows run
 # unsplit (two all-gathers a layer instead of the row split's exchanges, which a short chunk only waits on); 0: the
 # setting TF_GLM_HC_SPLIT_MIN_ROWS alone
@@ -683,13 +684,14 @@ class HcSplit:
             glue.hc_post(x, x, block, b.post[lo:hi], b.comb[lo:hi], round_parts=self.round)
 
     def glue_side(self, hc=None, norm=None, taps: tuple[int, ...] = (), final: bool = False,
-                  share: bool = True, router: Callable[[int, int], None] | None = None, quant=None) -> None:
+                  share: bool = True, router: Callable[[int, int], None] | None = None, quant=None,
+                  moe_rot: torch.Tensor | None = None) -> None:
         """``glue`` with its kernels on the side stream after the current stream's fills so far (TF_GLM_PROMPT_
         MICROBATCH: the half's glue under the other half's compute; ``join`` before reading what it wrote). The same
         kernels on the same rows in the same order, after the partials' exchange (earlier on the side stream). Without
         a side stream: ``glue`` in place."""
 
-        self.routed = self.quanted = False
+        self.routed = self.quanted = self.moe_quanted = False
         if self.stream is None:
             self.glue(hc, norm, taps, final, share=share)
             return
@@ -712,23 +714,35 @@ class HcSplit:
                                            pf_xchg.INSTANCE.fits(self.H * t.shape[1] * t.element_size())
                                            for t in (b.pick, b.wts, b.normed))):
             router = None
+        if moe_rot is not None and not (PF_MQ and router is not None and quant is None and hc is not None and share
+                                        and len(self.pieces) == 1 and self.world > 2 and not self.gather
+                                        and pf_xchg.INSTANCE is not None and hasattr(b, "nq8")
+                                        and b.normed.shape[1] % 128 == 0 and b.normed.stride(0) % 4 == 0 and all(
+                                            pf_xchg.INSTANCE.fits(self.H * t.shape[1] * t.element_size())
+                                            for t in (b.nq8, b.nqa))):
+            moe_rot = None
         self.ev_own.record(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(self.ev_own)
-            self._glue_rows(hc, norm, taps, final, share, router, quant)
+            self._glue_rows(hc, norm, taps, final, share, router, quant, moe_rot)
             self.ev_done.record(self.stream)
         self.pending = True
         self.routed = router is not None
         self.quanted = quant is not None
+        self.moe_quanted = moe_rot is not None
 
-    def _glue_rows(self, hc, norm, taps: tuple[int, ...], final: bool, share: bool, router=None, quant=None) -> None:
+    def _glue_rows(self, hc, norm, taps: tuple[int, ...], final: bool, share: bool, router=None, quant=None,
+                   moe_rot: torch.Tensor | None = None) -> None:
         """``glue``'s work on the current stream, piece by piece, its swaps in place (``glue_side``)."""
 
         b, c = self.b, self.w.cfg
         mine = self.mine()
-        use_w8 = quant is not None and getattr(quant, "w8", None) is not None
+        use_cb = quant is not None and getattr(quant, "w8_cb", None) is not None
+        use_w8 = use_cb or (quant is not None and getattr(quant, "w8", None) is not None)
         outs = [b.taps[slot] for slot in taps] + ([b.hidden] if final else []) + \
-            (([b.nq8, b.nqa] if use_w8 else [b.nq8, b.nqs, b.nqa]) if quant is not None else [b.normed] if hc is not None and share else []) + \
+            ([b.nq8, b.nqa] if moe_rot is not None else
+             ([b.nq8, b.nqa] if use_w8 else [b.nq8, b.nqs, b.nqa]) if quant is not None else
+             [b.normed] if hc is not None and share else []) + \
             ([b.pick, b.wts] if router is not None else [])
         for j, (off, n) in enumerate(self.pieces):
             lo, hi = mine + off, mine + off + n
@@ -743,10 +757,17 @@ class HcSplit:
                             b.comb[lo:hi], b.hcpart[lo:hi], c.eps, c.hc_eps, c.hc_iters, prompt=True)
             if router is not None:
                 router(lo, hi)
+            if moe_rot is not None:
+                from . import exl3_mm as _exl3_mm
+                _exl3_mm._ext().rot_rows_fp8(b.normed[lo:hi], b.normed.stride(0), moe_rot,
+                                             b.nq8[lo:hi], b.nqa[lo:hi].reshape(-1), hi - lo, b.normed.shape[1])
             if quant is not None:                       # shared.quantize_rows's launch, into the row buffers
                 from tensorfold.cuda.kernels import qmm as _shared
                 xn = b.normed[lo:hi]
-                _shared.quantize_rows_into(xn, b.nq8[lo:hi], None if use_w8 else b.nqs[lo:hi], b.nqa[lo:hi].reshape(-1), quant.gs)
+                if use_cb:
+                    _shared.quantize_rows_rm_into(xn, b.nq8[lo:hi], b.nqa[lo:hi].reshape(-1))
+                else:
+                    _shared.quantize_rows_into(xn, b.nq8[lo:hi], None if use_w8 else b.nqs[lo:hi], b.nqa[lo:hi].reshape(-1), quant.gs)
             if outs:
                 self._swap_rows(j, outs)
 

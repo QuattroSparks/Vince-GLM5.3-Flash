@@ -84,10 +84,26 @@ def refresh() -> None:
         _x.BCAST = bool(int(sw["bcast"]))
     if "xchg_time" in sw:
         _x.TIMED = bool(int(sw["xchg_time"]))
+    if "xchg_flush" in sw:
+        _x._ext().set_flush(int(sw["xchg_flush"]))
     if "pf8_tile" in sw and int(sw["pf8_tile"]) in (0, 1, 2):
         forward.PF8_TILE = int(sw["pf8_tile"])
     if "pf8_tile_blocks" in sw:
         forward.PF8_TILE_BLOCKS = int(sw["pf8_tile_blocks"])
+    if "exl3_fp8" in sw and int(sw["exl3_fp8"]) in (0, 1, 2):
+        from . import exl3_mm as _exl3_mm
+        _exl3_mm.PF_FP8_MODE = int(sw["exl3_fp8"])
+    if "fuse_combine" in sw:
+        forward.PF_FUSE_COMBINE = bool(int(sw["fuse_combine"]))
+    if "dflash_policy" in sw and str(sw["dflash_policy"]).strip():
+        from . import engine as _eng, multi as _multi_s
+        _pol = str(sw["dflash_policy"]).strip()
+        _code = _eng.encode_policy(_pol)
+        _eng.DFLASH_POLICY = _pol
+        _eng.EXL3_AUTO = _pol
+        if getattr(_multi_s, "_ACTIVE_SCHED", None) is not None:
+            _multi_s._ACTIVE_SCHED.dflash_code = _code
+            _multi_s._ACTIVE_SCHED.dflash_override = _code
     NO_REUSE = bool(int(sw.get("no_reuse", 0)))
     from . import multi as _multi     # rank 0 alone decides a chunk's rows and a slice's layers: no agreement needed
 
@@ -96,6 +112,6 @@ def refresh() -> None:
     print(f"[tensorfold] pf switches: shared_whole {forward.PF_SHARED_WHOLE}, fill_whole {int(hcsplit.PF_FILL_WHOLE)}, "
           f"gemm {int(pf_gemm.ENABLED)} (min rows {pf_gemm.MIN_ROWS}), kda_overlap {int(microbatch.PF_KDA_OVERLAP)}, "
           f"tap_tail {int(dflash2_multi.PF_TAP_TAIL)}, lean {int(forward.PF_LEAN)}, part16 {int(hcsplit.PF_PART16)}, "
-          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), no_reuse {int(NO_REUSE)}"
+          f"pf8_tile {forward.PF8_TILE} (<= {forward.PF8_TILE_BLOCKS} blocks), exl3_fp8 {__import__('tensorfold.families.glm5_next.cuda.exl3_mm', fromlist=['PF_FP8_MODE']).PF_FP8_MODE}, fc {int(forward.PF_FUSE_COMBINE)}, no_reuse {int(NO_REUSE)}"
           f"{f', busy_rows {_multi.RT_BUSY_ROWS}' if _multi.RT_BUSY_ROWS >= 0 else ''}"
           f"{f', fill_budget_ms {_multi.RT_FILL_BUDGET_MS:g}' if _multi.RT_FILL_BUDGET_MS > 0 else ''}", flush=True)

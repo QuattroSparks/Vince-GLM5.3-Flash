@@ -13,8 +13,48 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <stdlib.h>
+#include <cuda_runtime.h>
 
 namespace {
+
+static bool kda_pdl_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("TF_GLM_PDL");
+        v = (!e || !*e || e[0] != '0') ? 1 : 0;
+    }
+    return v != 0;
+}
+__device__ __forceinline__ void pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_launch() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+template <typename Kernel, typename... Args>
+static void launch_pdl(Kernel k, dim3 grid, unsigned threads, cudaStream_t stream, Args... args) {
+    if (kda_pdl_enabled()) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(threads);
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, args...));
+    } else {
+        k<<<grid, threads, 0, stream>>>(args...);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
 
 constexpr int DK = 128, DV = 128, TAPS = 4;
 
@@ -46,8 +86,8 @@ __device__ __forceinline__ void update(float (&s)[4][4], const float (&kk)[4], c
 }
 
 __global__ void __launch_bounds__(1024) chain_kernel(
-        int H, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
-        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ G, int g_stride,
+        int H, const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride, const __nv_bfloat16* G, int g_stride,
         const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ state_in, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
         const __nv_bfloat16* __restrict__ norm_w, float eps, float lower, int rows,
@@ -68,6 +108,8 @@ __global__ void __launch_bounds__(1024) chain_kernel(
         const float4 s4 = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK)[lane];
         s[j][0] = s4.x; s[j][1] = s4.y; s[j][2] = s4.z; s[j][3] = s4.w;
     }
+    pdl_wait();
+    pdl_launch();
     const float decay_rate = expf(a_log[h]);
     for (int r = 0; r < rows; ++r) {
         if (c >= 0) {
@@ -222,11 +264,13 @@ __global__ void __launch_bounds__(1024) replay_layers_kernel(
 
 // Block (row, head), 512 threads: conv + SiLU of the 3 x 128 q|k|v channels, the decay, beta, then the q/k norms.
 __global__ void __launch_bounds__(512) prep_kernel(
-        int H, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
-        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
+        int H, const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride, const __nv_bfloat16* __restrict__ cs,
         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
         float lower, float* __restrict__ q_out, float* __restrict__ k_save, __nv_bfloat16* __restrict__ v_save,
         float* __restrict__ g_save, float* __restrict__ b_save) {
+    pdl_wait();
+    pdl_launch();
     const int C = 3 * H * DK;
     const int r = blockIdx.x, h = blockIdx.y;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -274,8 +318,8 @@ __global__ void __launch_bounds__(512) prep_kernel(
 // Block (head, part): each warp owns 4 value rows; TR rows of saved k, q, decay, v and beta are staged in shared memory at a time.
 template <int WARPS, int TR>
 __global__ void __launch_bounds__(WARPS * 32) step_kernel(
-        int H, const float* __restrict__ state_in, const float* __restrict__ q_in, const float* __restrict__ k_save,
-        const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
+        int H, const float* __restrict__ state_in, const float* q_in, const float* k_save,
+        const __nv_bfloat16* v_save, const float* g_save, const float* b_save,
         int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
     constexpr int NT = WARPS * 32, VR = WARPS * 4;
     const int h = blockIdx.x, v0 = blockIdx.y * VR;
@@ -292,6 +336,8 @@ __global__ void __launch_bounds__(WARPS * 32) step_kernel(
         const float4 s4 = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK)[lane];
         s[j][0] = s4.x; s[j][1] = s4.y; s[j][2] = s4.z; s[j][3] = s4.w;
     }
+    pdl_wait();
+    pdl_launch();
     for (int r0 = 0; r0 < rows; r0 += TR) {
         const int n = rows - r0 < TR ? rows - r0 : TR;
         __syncthreads();
@@ -336,10 +382,13 @@ __global__ void __launch_bounds__(WARPS * 32) step_kernel(
 
 // Block (row, head), 128 threads: the gated RMSNorm of the read-out.
 __global__ void __launch_bounds__(128) out_kernel(
-        int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
+        int H, const __nv_bfloat16* y_in, const __nv_bfloat16* G, int g_stride,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {
     const int r = blockIdx.x, h = blockIdx.y;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const float nw = __bfloat162float(norm_w[t]);
+    pdl_wait();
+    pdl_launch();
     __shared__ float rinv;
     const size_t base = ((size_t)r * H + h) * DV;
     if (warp == 0) {
@@ -351,7 +400,7 @@ __global__ void __launch_bounds__(128) out_kernel(
     }
     __syncthreads();
     const float yn = __bfloat162float(y_in[base + t]) * rinv;
-    const float yw = __bfloat162float(norm_w[t]) * yn;
+    const float yw = nw * yn;
     const float gate = __bfloat162float(G[(size_t)r * g_stride + h * DV + t]);
     out[(size_t)r * H * DV + h * DV + t] = __float2bfloat16_rn(yw * sigmoidf_(gate));
 }
@@ -365,11 +414,13 @@ constexpr int SEG_COLS = 6, SEG_ROW0 = 0, SEG_ROWS = 1, SEG_SLOT = 2, SEG_PARITY
 
 // prep_kernel for block (row, head) of the whole window; the row's conv taps come from its segment.
 __global__ void __launch_bounds__(512) prep_seg_kernel(
-        int H, const int* __restrict__ seg, int nseg, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
-        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ conv,
+        int H, const int* __restrict__ seg, int nseg, const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride, const __nv_bfloat16* __restrict__ conv,
         size_t conv_slot_stride, const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
         const float* __restrict__ dt_bias, float lower, float* __restrict__ q_out, float* __restrict__ k_save,
         __nv_bfloat16* __restrict__ v_save, float* __restrict__ g_save, float* __restrict__ b_save) {
+    pdl_wait();
+    pdl_launch();
     const int C = 3 * H * DK;
     const int r = blockIdx.x, h = blockIdx.y;
     int row0 = -1, cslot = 0;
@@ -427,8 +478,8 @@ __global__ void __launch_bounds__(512) prep_seg_kernel(
 template <int WARPS, int TR>
 __global__ void __launch_bounds__(WARPS * 32) step_seg_kernel(
         int H, const int* __restrict__ seg, float* __restrict__ rec, size_t slot_stride, size_t parity_stride,
-        const float* __restrict__ q_in, const float* __restrict__ k_save, const __nv_bfloat16* __restrict__ v_save,
-        const float* __restrict__ g_save, const float* __restrict__ b_save, __nv_bfloat16* __restrict__ y_out) {
+        const float* q_in, const float* k_save, const __nv_bfloat16* v_save,
+        const float* g_save, const float* b_save, __nv_bfloat16* __restrict__ y_out) {
     constexpr int NT = WARPS * 32, VR = WARPS * 4;
     const int* e = seg + (blockIdx.x / H) * SEG_COLS;
     const int row0 = e[SEG_ROW0], rows = e[SEG_ROWS], slot = e[SEG_SLOT], parity = e[SEG_PARITY];
@@ -449,6 +500,8 @@ __global__ void __launch_bounds__(WARPS * 32) step_seg_kernel(
         const float4 s4 = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK)[lane];
         s[j][0] = s4.x; s[j][1] = s4.y; s[j][2] = s4.z; s[j][3] = s4.w;
     }
+    pdl_wait();
+    pdl_launch();
     for (int r0 = 0; r0 < rows; r0 += TR) {
         const int n = rows - r0 < TR ? rows - r0 : TR;
         __syncthreads();
@@ -546,13 +599,12 @@ void kda_chain_cuda(const at::Tensor& P, int64_t p_stride, int64_t b_off, const 
                     at::Tensor& b_save) {
     auto stream = at::cuda::getCurrentCUDAStream();
     const int H = (int)a_log.numel();
-    chain_kernel<<<H, 1024, 0, stream>>>(
+    launch_pdl(chain_kernel, dim3((unsigned)H), 1024, stream,
         H, ptr<__nv_bfloat16>(P), (int)p_stride, (int)b_off, ptr<__nv_bfloat16>(A), (int)a_stride,
         ptr<__nv_bfloat16>(G), (int)g_stride, ptr<__nv_bfloat16>(cs), ptr<__nv_bfloat16>(cw), ptr<float>(state_in),
         ptr<float>(a_log), ptr<float>(dt_bias), ptr<__nv_bfloat16>(norm_w), (float)eps, (float)lower, (int)rows,
         ptr<__nv_bfloat16>(out), ptr<float>(state_out), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save),
         ptr<float>(g_save), ptr<float>(b_save));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void kda_replay_cuda(const at::Tensor& state_in, const at::Tensor& k_save, const at::Tensor& v_save,
@@ -584,19 +636,16 @@ void kda_chain_wide_cuda(const at::Tensor& P, int64_t p_stride, int64_t b_off, c
     auto stream = at::cuda::getCurrentCUDAStream();
     const int H = (int)a_log.numel();
     const dim3 grid((unsigned)rows, (unsigned)H);
-    prep_kernel<<<grid, 512, 0, stream>>>(
+    launch_pdl(prep_kernel, grid, 512, stream,
         H, ptr<__nv_bfloat16>(P), (int)p_stride, (int)b_off, ptr<__nv_bfloat16>(A), (int)a_stride,
         ptr<__nv_bfloat16>(cs), ptr<__nv_bfloat16>(cw), ptr<float>(a_log), ptr<float>(dt_bias), (float)lower,
         ptr<float>(q_tmp), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save), ptr<float>(g_save), ptr<float>(b_save));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     constexpr int WARPS = 4, TR = 16;
-    step_kernel<WARPS, TR><<<dim3((unsigned)H, DV / 4 / WARPS), WARPS * 32, 0, stream>>>(
+    launch_pdl(step_kernel<WARPS, TR>, dim3((unsigned)H, DV / 4 / WARPS), WARPS * 32, stream,
         H, ptr<float>(state_in), ptr<float>(q_tmp), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save),
         ptr<float>(g_save), ptr<float>(b_save), (int)rows, ptr<__nv_bfloat16>(y_tmp), ptr<float>(state_out));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    out_kernel<<<grid, DV, 0, stream>>>(H, ptr<__nv_bfloat16>(y_tmp), ptr<__nv_bfloat16>(G), (int)g_stride,
-                                        ptr<__nv_bfloat16>(norm_w), (float)eps, ptr<__nv_bfloat16>(out));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    launch_pdl(out_kernel, grid, DV, stream, H, ptr<__nv_bfloat16>(y_tmp), ptr<__nv_bfloat16>(G), (int)g_stride,
+               ptr<__nv_bfloat16>(norm_w), (float)eps, ptr<__nv_bfloat16>(out));
 }
 
 void kda_chain_wide_segments_cuda(const at::Tensor& seg, int64_t nseg, const at::Tensor& P, int64_t p_stride,
@@ -610,21 +659,18 @@ void kda_chain_wide_segments_cuda(const at::Tensor& seg, int64_t nseg, const at:
     auto stream = at::cuda::getCurrentCUDAStream();
     const int H = (int)a_log.numel();
     const dim3 grid((unsigned)rows, (unsigned)H);
-    prep_seg_kernel<<<grid, 512, 0, stream>>>(
+    launch_pdl(prep_seg_kernel, grid, 512, stream,
         H, ptr<int>(seg), (int)nseg, ptr<__nv_bfloat16>(P), (int)p_stride, (int)b_off, ptr<__nv_bfloat16>(A),
         (int)a_stride, ptr<__nv_bfloat16>(conv), (size_t)conv_slot_stride, ptr<__nv_bfloat16>(cw), ptr<float>(a_log),
         ptr<float>(dt_bias), (float)lower, ptr<float>(q_tmp), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save),
         ptr<float>(g_save), ptr<float>(b_save));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     constexpr int WARPS = 4, TR = 16;
-    step_seg_kernel<WARPS, TR><<<dim3((unsigned)(nseg * H), DV / 4 / WARPS), WARPS * 32, 0, stream>>>(
+    launch_pdl(step_seg_kernel<WARPS, TR>, dim3((unsigned)(nseg * H), DV / 4 / WARPS), WARPS * 32, stream,
         H, ptr<int>(seg), ptr<float>(rec), (size_t)slot_stride, (size_t)parity_stride, ptr<float>(q_tmp),
         ptr<float>(k_save), ptr<__nv_bfloat16>(v_save), ptr<float>(g_save), ptr<float>(b_save),
         ptr<__nv_bfloat16>(y_tmp));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    out_kernel<<<grid, DV, 0, stream>>>(H, ptr<__nv_bfloat16>(y_tmp), ptr<__nv_bfloat16>(G), (int)g_stride,
-                                        ptr<__nv_bfloat16>(norm_w), (float)eps, ptr<__nv_bfloat16>(out));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    launch_pdl(out_kernel, grid, DV, stream, H, ptr<__nv_bfloat16>(y_tmp), ptr<__nv_bfloat16>(G), (int)g_stride,
+               ptr<__nv_bfloat16>(norm_w), (float)eps, ptr<__nv_bfloat16>(out));
 }
 
 void kda_replay_layers_segments_cuda(const at::Tensor& seg, int64_t nseg, at::Tensor& rec, int64_t slot_stride,

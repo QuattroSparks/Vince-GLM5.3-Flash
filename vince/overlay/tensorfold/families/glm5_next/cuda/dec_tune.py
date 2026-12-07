@@ -51,6 +51,10 @@ def apply_affinity(env=None, log=print) -> list[int] | None:
         allowed = sorted(set(cpus) & set(os.sched_getaffinity(0)))
         if not allowed:
             raise ValueError(f"no usable CPU in {cpus}")
+        reserved = []
+        if spec == "big" and (os.environ if env is None else env).get("TF_GLM_DEC_RESERVE_PROXY", "1") != "0" and len(allowed) >= 6:
+            reserved = allowed[-3:]
+            allowed = allowed[:-3]
         os.sched_setaffinity(0, allowed)
         for tid in os.listdir("/proc/self/task"):          # threads that already exist (new ones inherit)
             try:
@@ -60,5 +64,6 @@ def apply_affinity(env=None, log=print) -> list[int] | None:
     except (OSError, ValueError) as exc:
         log(f"[tensorfold] TF_GLM_DEC_CPUS={spec!r} not applied: {exc}", flush=True)
         return None
-    log(f"[tensorfold] TF_GLM_DEC_CPUS={spec}: this rank's threads run on CPUs {','.join(map(str, allowed))}", flush=True)
+    extra = f" (reserved {','.join(map(str, reserved))} for RoCE proxies)" if reserved else ""
+    log(f"[tensorfold] TF_GLM_DEC_CPUS={spec}: this rank's threads run on CPUs {','.join(map(str, allowed))}{extra}", flush=True)
     return allowed

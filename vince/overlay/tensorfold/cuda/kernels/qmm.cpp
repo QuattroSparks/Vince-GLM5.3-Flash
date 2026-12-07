@@ -13,6 +13,7 @@ void qmm_prefill8w_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&,
 void qmm_prefill8_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                        const at::Tensor&, at::Tensor&, int, int, bool, int);
 void qmm_quantize_rows_cuda(const at::Tensor&, at::Tensor&, const c10::optional<at::Tensor>&, at::Tensor&, int);
+void qmm_quantize_rows_rm_cuda(const at::Tensor&, at::Tensor&, at::Tensor&);
 
 // x (M, K) bf16 times a packed 4-bit weight; ``reduce`` false leaves the K slices unadded in ``part`` (SK, M, n).
 void qmm(const at::Tensor& x, const at::Tensor& xs, const at::Tensor& w, const at::Tensor& scales,
@@ -166,6 +167,21 @@ void qmm_quantize_rows(const at::Tensor& x, at::Tensor& x8, const c10::optional<
     qmm_quantize_rows_cuda(x, x8, xs, a, static_cast<int>(gs));
 }
 
+void qmm_quantize_rows_rm(const at::Tensor& x, at::Tensor& x8, at::Tensor& a) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.size(0) >= 1 &&
+                x.stride(1) == 1 && x.stride(0) >= x.size(1), "x: (M, K) bf16 with contiguous rows");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && (x.size(0) == 1 || x.stride(0) % 8 == 0),
+                "x rows must start on 16-byte boundaries");
+    const int64_t m = x.size(0), k = x.size(1);
+    TORCH_CHECK(k % 16 == 0, "K a multiple of 16");
+    TORCH_CHECK(x8.is_cuda() && x8.is_contiguous() &&
+                (x8.scalar_type() == at::kByte || x8.scalar_type() == at::kFloat8_e4m3fn) &&
+                x8.size(0) == m && x8.size(1) == k, "x8: (M, K) e4m3/uint8");
+    TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.scalar_type() == at::kFloat && a.numel() == m, "a: (M,) fp32");
+    c10::cuda::CUDAGuard guard(x.device());
+    qmm_quantize_rows_rm_cuda(x, x8, a);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qmm", &qmm);
     m.def("qmm_cfg", &qmm_cfg);
@@ -173,4 +189,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qmm_prefill8", &qmm_prefill8);
     m.def("qmm_prefill8w", &qmm_prefill8w);
     m.def("qmm_quantize_rows", &qmm_quantize_rows);
+    m.def("qmm_quantize_rows_rm", &qmm_quantize_rows_rm);
 }

@@ -226,17 +226,19 @@ class MultiDrafter:
         self.kc[i].index_copy_(1, idx, k)
         self.vc[i].index_copy_(1, idx, v)
         out = torch.empty((rows, d.heads * d.hd), dtype=torch.bfloat16, device=self.dev)
+        if d.dpf is not None:
+            d.dpf.site(i, "o")
         _dattn_seg_kernel[(d.kvh, S)](q, self.kc[i], self.vc[i], out, pos, slot, d.window, d.hd ** -0.5, rows,
                                       self.slot_rows, N=n, G=d.heads // d.kvh, NH=d.heads, HD=d.hd, CAP=self.cap,
                                       BK=64, CAUSAL=d.causal, RING=bool(d.ring), num_warps=4)
-        x = _dconv(d._row(out, L.o), dyn, L.a_base, 1, d.gs, x, seg=n)
+        x = _dconv(d._row(out, L.o, pf_site=(i, "a")), dyn, L.a_base, 1, d.gs, x, seg=n)
         normed, xs = d._norm(x, L.post_norm)
         dyn = _mm(normed, L.m_kp, xs)
         gu = _mm(_dconv(normed, dyn, L.m_base, 0, d.gs, seg=n), L.gu)
         act = torch.empty((rows, d.inter), dtype=torch.bfloat16, device=self.dev)
         axs = torch.empty((rows, d.inter // 64), dtype=torch.float32, device=self.dev)
         glue.swiglu(gu, act, axs, NO_LIMIT)
-        return _dconv(d._row(act, L.down, axs), dyn, L.m_base, 1, d.gs, x, seg=n)
+        return _dconv(d._row(act, L.down, axs, pf_site=(i, "f")), dyn, L.m_base, 1, d.gs, x, seg=n)
 
     def _block_compute(self, S: int) -> None:
         """S streams' blocks [pending, mask x (block - 1)] at their committed lengths (``b_meta``), then each
@@ -269,6 +271,8 @@ class MultiDrafter:
             w.comm.all_gather(packed.view(-1), self.cand[:size])
         else:
             self.cand[:size].copy_(packed.view(-1))
+        if d.dpf is not None:
+            d.dpf.join()
 
     def _taps_compute(self, T: int) -> None:
         """Context updates of T stacked rows (``t_meta``: each row's position and destination), then each updated

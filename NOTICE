@@ -174,7 +174,8 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 
   Added: start-vince.sh, stop-vince.sh, .gitignore, .env (two of the project's own settings switched on) and the
   folder vince/ (modes.sh, local.sh.example, build-image.sh, check.sh, CREDITS.md, tools/, results/, overlay/ and the
-  diff glm53-vince-v2.9.patch); docs/img/v2.4-sparkdash-*.png and docs/img/v2.9-sparkdash-*.png (screenshots of this fork's measurements).
+  diff glm53-vince-v3.0.patch); docs/agent-setup.md (recipe and harness setup runbook); and
+  docs/img/v2.4-sparkdash-*.png, docs/img/v2.9-sparkdash-*.png and docs/img/v3.0-sparkdash-*.png (screenshots of this fork's measurements).
   Changed: README.md is this fork's (the project's README is kept as README-Mia.md); CHANGELOG.md has this fork's
   entries on top; this section of NOTICE. start.sh: the COPY_MAX check allows up to TF_GLM_MAX_ROWS - 1 (was 15).
   scripts/config.sh: TF_GLM_WIDE_GRAPHS reads WIDE_GRAPHS when it is set. .github/: the issue and pull-request
@@ -189,7 +190,7 @@ Version 2.0 (see LICENSE). As Apache-2.0, section 4 asks, the changes are:
 vince/overlay (modified TensorFold files)
   The files under vince/overlay/tensorfold/ are files of TensorFold v0.6.0 as this project's patches/ leave them,
   modified further by this fork; vince/build-image.sh copies them over the installed package in an image layer on
-  top of the project's image. vince/glm53-vince-v2.9.patch is the diff of this fork's changes against that package.
+  top of the project's image. vince/glm53-vince-v3.0.patch is the diff of this fork's changes against that package.
   They stay under TensorFold's licenses as described above (Apache-2.0, and for code written before 0.6.0 its MIT
   notice: keep TensorFold's NOTICE and the copyright and permission notice above with any copy), with the changes of
   patches/ under Apache-2.0 as credited above (among them, in exl3.cu, exl3.cpp and exl3_mm.py, the decode loads
@@ -269,6 +270,23 @@ Prefill and decode kernel upgrades and 3-stage Tensor-Core chunked KDA (v2.9, 20
   decode.py, dflash2.py, dflash2_multi.py, multi.py, multi_prefill.py, hcsplit.py, kda_chunk.cpp, kda_chunked.py and
   engine.py wire zero-copy DFlash2 tap passing, opt-in BF16-sourced W8A8 dense prefill (TF_GLM_PF_W8=1, off by
   default), and opt-in drafter quantization switches.
+
+Blackwell FP8 dense prefill, MoE Hadamard FP8 broadcast, race-free EXL3 FP8, BF16-wire RoCE & PDL (v3.0, 2026-12-07)
+  vince/overlay/tensorfold/cuda/kernels/qmm_prefill8.cu, qmm.cpp, qmm.cu, qmm.py and qmm_frag.cuh (new file), plus
+  families/glm5_next/cuda/qmm.py, weights.py, forward.py, hcsplit.py and microbatch.py add Blackwell cuBLASLt split-N
+  FP8 dense prefill (TF_GLM_PF_W8=1, TF_GLM_PF_CUBLAS_FP8=1) and MoE own-row Hadamard FP8 broadcast (TF_GLM_PF_MQ=1).
+  families/glm5_next/cuda/exl3.cu, exl3.cpp and exl3_mm.py fix a cp.async shared-memory race in prompt_mainloop_fp8 /
+  prompt_mainloop_fp8_rs (TF_GLM_EXL3_PF_FP8=2) and enable PDL on EXL3 decode kernels. cuda/roce_proxy.c (new overlay
+  copy of TensorFold's b12x RoCEnante proxy, ABI 7), cuda/roce.cu, roce.cpp, roce.py, families/glm5_next/cuda/pf_xchg_proxy.c
+  (ABI 1008), pf_xchg.cu, pf_xchg.cpp, pf_xchg.py and dec_tune.py add BF16-wire 3-slot decode RoCE, single-block polling,
+  3-slot 8-substripe cut-through ring prefill exchange, pushbuffer flush (TF_GLM_PF_XCHG_FLUSH=1), and proxy core pinning
+  (building on b12x RoCEnante, Apache-2.0; Mia's AI Lab ring relay, Apache-2.0; and design ideas from Christopher Owen's
+  dgx-spark-networking, Apache-2.0, and Pico's pico-dgx-ds4, MIT). families/glm5_next/cuda/hc.cu (new overlay copy),
+  hc.cpp (new overlay copy), glue.py, kda.cu and kda.py (new overlay copy) add Programmatic Dependent Launch (TF_GLM_PDL=1).
+  l2pf.py, dflash2.py, dflash2_multi.py, multi.py, pf_switches.py and extra/bin/tensorfold wire 16 MiB decode L2 prefetch
+  with DFlash2 DraftPrefetch, nc4 trellis loads, CTA launch order, and v3.0 scheduling switches. All 54 overlay diffs vs.
+  Mia's tensorfold-glm53:v0.6.0 base are recorded in vince/glm53-vince-v3.0.patch; vince/modes.sh holds the portable
+  v3.0 defaults and docs/agent-setup.md documents setup and client harness configuration.
 
 A note on the DFlash2 drafter's licence
   The project's NOTICE above records CC BY-NC-ND 4.0 for incoai/GLM-5.3-Flash-DFlash2. Its model card read on

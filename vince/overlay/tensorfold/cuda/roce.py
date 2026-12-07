@@ -34,6 +34,11 @@ BLOCKS = 8                               # the largest grid; smaller shards laun
 SPIN_LIMIT = 20_000_000                  # flag polls (~1 us each) before a wait poisons the runtime: ~20 s
 
 
+def dec_bf16_wire() -> bool:
+    """TF_GLM_DEC_PARTIALS=bf16 (default): send bf16 partials over decode RoCE (2x smaller wire payloads, matching
+    prefill TF_GLM_PROMPT_PARTIALS=bf16); fp32 keeps v2.9 exact fp32 wire partials."""
+    return (os.environ.get("TF_GLM_DEC_PARTIALS", "bf16") or "bf16").strip().lower() == "bf16"
+
 def spin_limit() -> int:
     """TF_ROCE_WAIT_S: how long a GPU wait for the peer's shard may take before it poisons the runtime (default 20 s;
     graphs keep the value they were captured with)."""
@@ -68,7 +73,7 @@ def proxy_library() -> ctypes.CDLL:
                 raise RuntimeError("the RoCE all-gather needs a C compiler and libibverbs headers")
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f".{target.name}.{os.getpid()}")
-            cmd = [cc, "-O2", "-std=gnu11", "-shared", "-fPIC", "-o", str(tmp), str(_SOURCE), "-libverbs", "-lpthread"]
+            cmd = [cc, "-O3", "-std=gnu11", "-shared", "-fPIC", "-o", str(tmp), str(_SOURCE), "-libverbs", "-lpthread"]
             done = subprocess.run(cmd, capture_output=True, text=True)
             if done.returncode != 0:
                 raise RuntimeError("building the RoCE proxy failed: " + " ".join(cmd) + "\n" + done.stderr)
@@ -86,7 +91,7 @@ def proxy_library() -> ctypes.CDLL:
             ("roce_stat", u64, [p, i]), ("roce_hca_stat", u64, [p, i, i]), ("roce_destroy", None, [p])):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = res, args
-    if lib.roce_abi_version() != 6:
+    if lib.roce_abi_version() != 7:
         raise RuntimeError("unexpected RoCE proxy ABI version")
     return lib
 
@@ -96,7 +101,7 @@ def _ext():
     from tensorfold.cuda.build import load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_roce_v1", sources=[str(here / "roce.cpp"), str(here / "roce.cu")],
+    return load(name="tensorfold_roce_v3", sources=[str(here / "roce.cpp"), str(here / "roce.cu")],
                 extra_cuda_cflags=["-O3"], verbose=False)
 
 
@@ -189,6 +194,127 @@ def plan_routes(addrs: list[list[tuple[int, int] | None]], ring: bool = False) -
     return {k: v[:least] for k, v in pairs.items()}, least
 
 
+
+class _CUmemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CUmemAllocFlags(ctypes.Structure):
+    _fields_ = [("compressionType", ctypes.c_ubyte), ("gpuDirectRDMACapable", ctypes.c_ubyte),
+                ("usage", ctypes.c_ushort), ("reserved", ctypes.c_ubyte * 4)]
+
+
+class _CUmemAllocationProp(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("requestedHandleTypes", ctypes.c_int), ("location", _CUmemLocation),
+                ("win32HandleMetaData", ctypes.c_void_p), ("allocFlags", _CUmemAllocFlags)]
+
+
+class _CUmemAccessDesc(ctypes.Structure):
+    _fields_ = [("location", _CUmemLocation), ("flags", ctypes.c_int)]
+
+
+class HostNumaRegion:
+    """Host-NUMA pinned virtual-memory region (cuMemCreate HOST_NUMA) accessible by CPU, GPU (236 vs 178 GB/s on GB10),
+    and ConnectX-7 RDMA (ibv_reg_mr). Falls back to torch.zeros(..., pin_memory=True) if disabled or unavailable."""
+
+    def __init__(self, nbytes: int, *, numa_id: int = 0) -> None:
+        self._nbytes = int(nbytes)
+        self._fallback = None
+        self._libcuda = None
+        self._va = 0
+        self._hdl = 0
+        self._alloc_size = 0
+        self.is_host_numa = False
+
+        use_numa = os.environ.get("TF_ROCE_HOST_NUMA", "1").strip() != "0"
+        if use_numa:
+            try:
+                torch.cuda.init()
+                dev = torch.cuda.current_device()
+                lib = ctypes.CDLL("libcuda.so.1")
+                prop = _CUmemAllocationProp()
+                prop.type = 1                    # CU_MEM_ALLOCATION_TYPE_PINNED
+                prop.location.type = 3           # CU_MEM_LOCATION_TYPE_HOST_NUMA
+                prop.location.id = int(numa_id)
+                gran = ctypes.c_size_t(0)
+                rc = lib.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), ctypes.c_int(0))
+                if rc != 0 or gran.value == 0:
+                    raise RuntimeError(f"cuMemGetAllocationGranularity rc={rc}")
+                sz = -(-self._nbytes // gran.value) * gran.value
+                hdl = ctypes.c_uint64(0)
+                rc = lib.cuMemCreate(ctypes.byref(hdl), ctypes.c_size_t(sz), ctypes.byref(prop), ctypes.c_uint64(0))
+                if rc != 0:
+                    raise RuntimeError(f"cuMemCreate rc={rc}")
+                va = ctypes.c_uint64(0)
+                rc = lib.cuMemAddressReserve(ctypes.byref(va), ctypes.c_size_t(sz), ctypes.c_size_t(0),
+                                             ctypes.c_uint64(0), ctypes.c_uint64(0))
+                if rc != 0:
+                    lib.cuMemRelease(hdl)
+                    raise RuntimeError(f"cuMemAddressReserve rc={rc}")
+                rc = lib.cuMemMap(va, ctypes.c_size_t(sz), ctypes.c_size_t(0), hdl, ctypes.c_uint64(0))
+                if rc != 0:
+                    lib.cuMemAddressFree(va, ctypes.c_size_t(sz))
+                    lib.cuMemRelease(hdl)
+                    raise RuntimeError(f"cuMemMap rc={rc}")
+                acc = (_CUmemAccessDesc * 2)()
+                acc[0].location.type = 1         # CU_MEM_LOCATION_TYPE_DEVICE
+                acc[0].location.id = int(dev)
+                acc[0].flags = 3                 # CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+                acc[1].location.type = 3         # CU_MEM_LOCATION_TYPE_HOST_NUMA
+                acc[1].location.id = int(numa_id)
+                acc[1].flags = 3
+                rc = lib.cuMemSetAccess(va, ctypes.c_size_t(sz), acc, ctypes.c_size_t(2))
+                if rc != 0:
+                    lib.cuMemUnmap(va, ctypes.c_size_t(sz))
+                    lib.cuMemAddressFree(va, ctypes.c_size_t(sz))
+                    lib.cuMemRelease(hdl)
+                    raise RuntimeError(f"cuMemSetAccess rc={rc}")
+                ctypes.memset(ctypes.c_void_p(va.value), 0, sz)
+                self._libcuda = lib
+                self._va = int(va.value)
+                self._hdl = int(hdl.value)
+                self._alloc_size = int(sz)
+                self.is_host_numa = True
+                return
+            except Exception as exc:
+                print(f"[tensorfold] HostNumaRegion fallback to pin_memory ({self._nbytes} B): {exc}", flush=True)
+        self._fallback = torch.zeros(self._nbytes, dtype=torch.uint8, pin_memory=True)
+
+    def data_ptr(self) -> int:
+        return self._va if self.is_host_numa else int(self._fallback.data_ptr())
+
+    def numel(self) -> int:
+        return self._nbytes
+
+    def int32_view(self, byte_off: int, count: int):
+        if self.is_host_numa:
+            import numpy as np
+            return np.ctypeslib.as_array((ctypes.c_int32 * count).from_address(self._va + byte_off))
+        return self._fallback[byte_off:byte_off + 4 * count].view(torch.int32).numpy()
+
+    def close(self) -> None:
+        if self._libcuda is not None and self._va:
+            lib = self._libcuda
+            va, hdl, sz = ctypes.c_uint64(self._va), ctypes.c_uint64(self._hdl), ctypes.c_size_t(self._alloc_size)
+            self._va = 0
+            self._hdl = 0
+            self._libcuda = None
+            try:
+                lib.cuMemUnmap(va, sz)
+                lib.cuMemRelease(hdl)
+                lib.cuMemAddressFree(va, sz)
+            except Exception:
+                pass
+        self._fallback = None
+
+    def __del__(self) -> None:
+        try:
+            if sys is not None and not sys.is_finalizing():
+                self.close()
+        except Exception:
+            pass
+
+
 class RoceGather:
     """One rank's side of the exchange: the pinned region, the proxy thread and the gather launches."""
 
@@ -206,13 +332,13 @@ class RoceGather:
         if lib.roce_layout(world, self.slot_bytes, out) != 0:
             raise ValueError(f"RoCE layout refused world {world}, slot {self.slot_bytes}")
         recv_off, flag_off, send_off, ctrl_off, total, self.flag_stride, self.slots = (int(v) for v in out)
-        self.region = torch.zeros(total, dtype=torch.uint8, pin_memory=True)   # flags and ctrl start at 0
+        self.region = HostNumaRegion(total)   # flags and ctrl start at 0
         base = self.region.data_ptr()
         self.recv, self.flag, self.send, self.ctrl = base + recv_off, base + flag_off, base + send_off, base + ctrl_off
-        self.ctrl_words = self.region[ctrl_off:ctrl_off + 28].view(torch.int32).numpy()
+        self.ctrl_words = self.region.int32_view(ctrl_off, 8)
         self.classes = BLOCKS.bit_length()
-        # epoch, stage arrivals and tail arrivals by power-of-two grid, poison
-        self.counters = torch.zeros(2 + 2 * self.classes, dtype=torch.int32, device="cuda")
+        # epoch, stage arrivals and tail arrivals by power-of-two grid, poison, ready (poison + 1)
+        self.counters = torch.zeros(3 + 2 * self.classes, dtype=torch.int32, device="cuda")
         self.hcas = _hcas(world)
         fixed = os.environ.get("TF_ROCE_GID_INDEX") or os.environ.get("NCCL_IB_GID_INDEX")
         found = [None] * len(self.hcas) if world == 2 else [_ipv4_gid(h) for h in self.hcas]
@@ -313,30 +439,57 @@ class RoceGather:
 
     def all_gather_hc_post(self, send: torch.Tensor, x: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> None:
         nbytes = send.numel() * send.element_size()
-        packs = nbytes // PACK
-        d_packs = send.shape[1] // 4
-        need = max(1, -(-packs // (2 * THREADS)))
-        grid = min(1 << (need - 1).bit_length(), BLOCKS)
-        klass = grid.bit_length() - 1
-        c = self.counters.data_ptr()
-        _ext().gather_hc_post(send, x, post, comb, packs, nbytes, d_packs, self.recv, self.flag, self.send, self.ctrl,
-                              self.slot_bytes, c, c + 4 * (1 + klass), c + 4 * (1 + self.classes + klass),
-                              c + 4 * (1 + 2 * self.classes), self.spin, self.world, self.rank, self.slots,
-                              self.flag_stride, self.n_flag, grid, THREADS)
+        use_bf16 = dec_bf16_wire() and send.shape[1] % 8 == 0 and x.data_ptr() % 16 == 0 and (nbytes // 2) % PACK == 0
+        if use_bf16:
+            wbytes = nbytes // 2
+            wpacks = wbytes // PACK
+            d_wp = send.shape[1] // 8
+            need = max(1, -(-wpacks // (2 * THREADS)))
+            grid = min(1 << (need - 1).bit_length(), BLOCKS)
+            klass = grid.bit_length() - 1
+            c = self.counters.data_ptr()
+            _ext().gather_hc_post_bf16(send, x, post, comb, wpacks, wbytes, d_wp, self.recv, self.flag, self.send,
+                                       self.ctrl, self.slot_bytes, c, c + 4 * (1 + klass),
+                                       c + 4 * (1 + self.classes + klass), c + 4 * (1 + 2 * self.classes), self.spin,
+                                       self.world, self.rank, self.slots, self.flag_stride, self.n_flag, grid, THREADS)
+        else:
+            packs = nbytes // PACK
+            d_packs = send.shape[1] // 4
+            need = max(1, -(-packs // (2 * THREADS)))
+            grid = min(1 << (need - 1).bit_length(), BLOCKS)
+            klass = grid.bit_length() - 1
+            c = self.counters.data_ptr()
+            _ext().gather_hc_post(send, x, post, comb, packs, nbytes, d_packs, self.recv, self.flag, self.send, self.ctrl,
+                                  self.slot_bytes, c, c + 4 * (1 + klass), c + 4 * (1 + self.classes + klass),
+                                  c + 4 * (1 + 2 * self.classes), self.spin, self.world, self.rank, self.slots,
+                                  self.flag_stride, self.n_flag, grid, THREADS)
         if not torch.cuda.is_current_stream_capturing():
             self.check()
 
     def all_gather_sum_bf16(self, send: torch.Tensor, out: torch.Tensor) -> None:
         nbytes = send.numel() * send.element_size()
-        packs = nbytes // PACK
-        need = max(1, -(-packs // (2 * THREADS)))
-        grid = min(1 << (need - 1).bit_length(), BLOCKS)
-        klass = grid.bit_length() - 1
-        c = self.counters.data_ptr()
-        _ext().gather_sum_bf16(send, out, packs, nbytes, self.recv, self.flag, self.send, self.ctrl, self.slot_bytes,
-                               c, c + 4 * (1 + klass), c + 4 * (1 + self.classes + klass),
-                               c + 4 * (1 + 2 * self.classes), self.spin, self.world, self.rank, self.slots,
-                               self.flag_stride, self.n_flag, grid, THREADS)
+        use_bf16 = dec_bf16_wire() and out.data_ptr() % 16 == 0 and (nbytes // 2) % PACK == 0
+        if use_bf16:
+            wbytes = nbytes // 2
+            wpacks = wbytes // PACK
+            need = max(1, -(-wpacks // (2 * THREADS)))
+            grid = min(1 << (need - 1).bit_length(), BLOCKS)
+            klass = grid.bit_length() - 1
+            c = self.counters.data_ptr()
+            _ext().gather_sum_bf16_in16(send, out, wpacks, wbytes, self.recv, self.flag, self.send, self.ctrl,
+                                        self.slot_bytes, c, c + 4 * (1 + klass), c + 4 * (1 + self.classes + klass),
+                                        c + 4 * (1 + 2 * self.classes), self.spin, self.world, self.rank, self.slots,
+                                        self.flag_stride, self.n_flag, grid, THREADS)
+        else:
+            packs = nbytes // PACK
+            need = max(1, -(-packs // (2 * THREADS)))
+            grid = min(1 << (need - 1).bit_length(), BLOCKS)
+            klass = grid.bit_length() - 1
+            c = self.counters.data_ptr()
+            _ext().gather_sum_bf16(send, out, packs, nbytes, self.recv, self.flag, self.send, self.ctrl, self.slot_bytes,
+                                   c, c + 4 * (1 + klass), c + 4 * (1 + self.classes + klass),
+                                   c + 4 * (1 + 2 * self.classes), self.spin, self.world, self.rank, self.slots,
+                                   self.flag_stride, self.n_flag, grid, THREADS)
         if not torch.cuda.is_current_stream_capturing():
             self.check()
 
@@ -344,7 +497,7 @@ class RoceGather:
         """Raise if a wait timed out on the GPU or the proxy thread failed."""
 
         if self.ctrl_words[2] != 0 or (self.ctx and self.lib.roce_failed(self.ctx)):
-            peer, hca = int(self.ctrl_words[3]), int(self.ctrl_words[6])
+            peer, hca = int(self.ctrl_words[3]), int(self.ctrl_words[7])
             why = self.lib.roce_error(self.ctx).decode(errors="replace") if self.ctx else ""
             raise RuntimeError(f"RoCE all-gather failed (sequence {int(self.ctrl_words[2])}, peer {peer}, hca {hca})"
                                f"{': ' + why if why else ''} [{self.stats()}]")
@@ -366,6 +519,9 @@ class RoceGather:
             self.lib.roce_stop(self.ctx)
             self.lib.roce_destroy(self.ctx)
             self.ctx = None
+        if getattr(self, "region", None) is not None:
+            self.region.close()
+            self.region = None
 
 
 class RoceComm:

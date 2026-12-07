@@ -31,6 +31,7 @@ def _pf_int(name: str, default: int, allowed: tuple[int, ...]) -> int:
 # Prefill work (2026-11-08), every one the same bits (scheduling only):
 # TF_GLM_PF_SHARED_WHOLE: a prompt chunk's MoE shared expert on all its rows at once (1), or on a side stream beside
 # the router and the routed experts (2); 0 (Mia's): inside the partials' fill, piece by piece.
+PF_FUSE_COMBINE = __import__("os").environ.get("TF_GLM_PF_FUSE_COMBINE", "0").strip() == "1"
 PF_SHARED_WHOLE = _pf_int("TF_GLM_PF_SHARED_WHOLE", 0, (0, 1, 2))
 # TF_GLM_PF_FP8=1 (lossy, opt-in, start time only: every rank must agree): prompt chunks' 4-bit dense projections take
 # FP8 activations (``mm``)
@@ -495,6 +496,12 @@ def mm(b: Buffers, x: torch.Tensor, q, xs: torch.Tensor | None, out: torch.Tenso
             tile = 0
             if PF8_TILE and -(-x.shape[0] // 128) * -(-q.n // 128) <= PF8_TILE_BLOCKS:
                 tile = PF8_TILE       # pf switch pf8_tile: another tile for calls of few 128x128 blocks (same bits)
+            if getattr(q, "w8_cb", None) is not None:
+                x8, a = shared.quantize_rows_rm(xc)
+                if not f32:
+                    return shared.prefill_matmul8_cb((x8, a), q.w8_cb, q.w8_cb_scales, q.n, out=out)
+                out.copy_(shared.prefill_matmul8_cb((x8, a), q.w8_cb, q.w8_cb_scales, q.n))
+                return out
             if q.w8 is not None:
                 x8, _, a = shared.quantize_rows(xc, q.gs, need_xs=False)
                 return shared.prefill_matmul8w((x8, a), q.w8, q.w8_scales, q.n, q.gs, f32=f32, out=out, tile=tile)
@@ -559,7 +566,10 @@ def kda_front(layer: LayerW, b: Buffers, lo: int, hi: int) -> None:
     sp = b.split
     if sp is not None and sp.active and getattr(sp, "quanted", False):
         # TF_GLM_PF_KQ: every row's quantized input came from its owner (the same kernel on the same row)
-        if k.proj.w8 is not None:
+        if getattr(k.proj, "w8_cb", None) is not None:
+            shared.prefill_matmul8_cb((b.nq8[lo:hi], b.nqa[lo:hi].reshape(-1)), k.proj.w8_cb, k.proj.w8_cb_scales,
+                                      k.proj.n, out=p)
+        elif k.proj.w8 is not None:
             shared.prefill_matmul8w((b.nq8[lo:hi], b.nqa[lo:hi].reshape(-1)), k.proj.w8, k.proj.w8_scales,
                                     k.proj.n, k.proj.gs, f32=False, out=p)
         else:
@@ -900,12 +910,23 @@ def mlp_block(layer: LayerW, w: Weights, b: Buffers, R: int, done: tuple[int, in
     return out_proj(w, b, b.act[:R], m.down, b.xs_act[:R], R, site=(layer.index, "f"))
 
 
-def shared_front(layer: LayerW, w: Weights, b: Buffers, lo: int, hi: int) -> None:
+def shared_front(layer: LayerW, w: Weights, b: Buffers, lo: int, hi: int,
+                 pre_rot: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """The MoE's shared expert (an EXL3 checkpoint's, BF16 / FP8 / 4-bit matmuls) on rows lo .. hi: b.sy."""
 
     s, c = layer.moe.shared, w.cfg
     with prof.timed("moe: shared expert"):
-        mm(b, b.normed[lo:hi], s.gu, b.xs[lo:hi], b.sgu[lo:hi])
+        if b.prefill and PF_FP8 and getattr(s.gu, "w8_cb_is_rot", False):
+            if pre_rot is not None:
+                xh8, xh_sc = pre_rot[0][lo:hi], pre_rot[1][lo:hi]
+            else:
+                from . import exl3_mm as _exl3_mm
+                _exl3_mm._ext().rot_rows_fp8(b.normed[lo:hi], b.normed.stride(0), layer.moe.experts.shared_suh,
+                                             b.exl3.xh8[lo:hi], b.exl3.xh_sc[lo:hi], hi - lo, c.hidden)
+                xh8, xh_sc = b.exl3.xh8[lo:hi], b.exl3.xh_sc[lo:hi]
+            shared.prefill_matmul8_cb((xh8, xh_sc), s.gu.w8_cb, s.gu.w8_cb_scales, s.gu.n, out=b.sgu[lo:hi])
+        else:
+            mm(b, b.normed[lo:hi], s.gu, b.xs[lo:hi], b.sgu[lo:hi])
         glue.swiglu(b.sgu[lo:hi], b.sact[lo:hi], b.sxs[lo:hi], c.limit)
         mm(b, b.sact[lo:hi], s.down, b.sxs[lo:hi], b.sy[lo:hi], f32=True)
 
@@ -914,8 +935,8 @@ def moe_route(layer: LayerW, w: Weights, b: Buffers, lo: int, hi: int) -> None:
     """The MoE router and its top-k on rows lo .. hi: b.pick, b.wts (row-independent kernels)."""
 
     c, m = w.cfg, layer.moe
-    glue.router(b.normed[lo:hi], m.router, b.mlog[lo:hi])
-    glue.select(b.mlog[lo:hi], m.bias, b.pick[lo:hi], b.wts[lo:hi], c.top_k, c.experts, c.routed_scale, c.norm_topk)
+    glue.router_select(b.normed[lo:hi], m.router, m.bias, b.mlog[lo:hi], b.pick[lo:hi], b.wts[lo:hi],
+                       c.top_k, c.experts, c.routed_scale, c.norm_topk)
 
 
 def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int, done: tuple[int, int] | None = None) -> torch.Tensor:
@@ -934,47 +955,67 @@ def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int, done: tuple[int, in
         # EXL3: the routed slots through the trellis kernels, the shared expert (last slot) through BF16 matmuls
         from . import exl3_mm
 
-        side = b.side if (b.side is not None and done is None and isinstance(m.shared.gu, qmm.Q4)
-                          and isinstance(m.shared.down, qmm.Q4)) else None
+        pre_rot = None
+        if sp is not None and sp.active and getattr(sp, "moe_quanted", False):
+            sp.moe_quanted = False
+            pre_rot = (b.nq8[:R], b.nqa[:R].reshape(-1))
+        elif (b.prefill and PF_FP8 and getattr(m.shared.gu, "w8_cb_is_rot", False)
+              and b.exl3.xh8 is not None and m.experts.shared_suh is not None
+              and exl3_mm.prompt_fp8_mode() in (1, 2)):
+            exl3_mm._ext().rot_rows_fp8(b.normed[:R], b.normed.stride(0), m.experts.shared_suh,
+                                        b.exl3.xh8, b.exl3.xh_sc, R, c.hidden)
+            pre_rot = (b.exl3.xh8[:R], b.exl3.xh_sc[:R])
+
+        fuse_combine = bool(b.prefill and PF_FUSE_COMBINE and b.plan.tile in (64, 128) and b.sy is not None
+                            and b.wts.is_contiguous())
+        side = None if fuse_combine else (b.side if (b.side is not None and done is None
+                          and isinstance(m.shared.gu, qmm.Q4) and isinstance(m.shared.down, qmm.Q4)) else None)
         main = torch.cuda.current_stream() if side is not None else None
-        if side is not None:
-            # TF_GLM_SIDE: the shared expert on the side stream after everything queued so far (the normed rows),
-            # beside the router, the selection and the routed experts; joined before the combine reads b.sy. Its
-            # buffers (sgu, sact, sxs, sy) are its own; the same kernels and arguments: the same bits
+        if fuse_combine:
+            for a, z in undone(R, done):
+                shared_front(layer, w, b, a, z, pre_rot=pre_rot)
+            done = (0, R)
+        elif side is not None:
             side.wait_stream(main)
             with torch.cuda.stream(side):
-                shared_front(layer, w, b, 0, R)
+                shared_front(layer, w, b, 0, R, pre_rot=pre_rot)
             done = (0, R)
         elif l2pf.ACTIVE is not None and done is None:
-            # TF_GLM_L2PF: the shared expert before the routed experts (disjoint buffers, the same kernels: the same
-            # bits), while the L2 still holds what site "a" prefetched for it
-            shared_front(layer, w, b, 0, R)
+            shared_front(layer, w, b, 0, R, pre_rot=pre_rot)
             done = (0, R)
         elif b.prefill and done is None and PF_SHARED_WHOLE:
-            # TF_GLM_PF_SHARED_WHOLE (prefill work): a prompt chunk's shared expert on all its rows at once (2: on a
-            # prefill side stream beside the router and the routed experts), not piece by piece inside the partials'
-            # fill (row-independent matmuls on their own buffers sgu / sact / sxs / sy: the same bits)
             if PF_SHARED_WHOLE == 2:
                 side = _pf_side()
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    shared_front(layer, w, b, 0, R)
+                    shared_front(layer, w, b, 0, R, pre_rot=pre_rot)
             else:
-                shared_front(layer, w, b, 0, R)
+                shared_front(layer, w, b, 0, R, pre_rot=pre_rot)
             done = (0, R)
         with prof.timed("moe: routed (exl3)"):
-            exl3_mm.routed(b.normed[:R], b.pick, b.plan, m.experts, b.exl3, b.ey.view(-1, c.hidden), R, c.limit)
+            if fuse_combine:
+                exl3_mm.routed(b.normed[:R], b.pick, b.plan, m.experts, b.exl3, b.ey.view(-1, c.hidden), R, c.limit,
+                               fuse_out=b.sy[:R], wts=b.wts[:R], pre_rot=pre_rot)
+            else:
+                exl3_mm.routed(b.normed[:R], b.pick, b.plan, m.experts, b.exl3, b.ey.view(-1, c.hidden), R, c.limit,
+                               pre_rot=pre_rot)
         if side is not None:
             main.wait_stream(side)
 
         def fill(lo: int, hi: int) -> None:
+            if fuse_combine:
+                with prof.timed("moe: combine"):
+                    p16 = getattr(b, "part16", None)
+                    if p16 is not None:
+                        p16[lo:hi].copy_(b.sy[lo:hi])
+                    else:
+                        b.part[lo:hi].copy_(b.sy[lo:hi])
+                return
             for a, z in undone(hi, done):     # rows lo .. hi the front has not run on
                 if max(a, lo) < z:
-                    shared_front(layer, w, b, max(a, lo), z)
+                    shared_front(layer, w, b, max(a, lo), z, pre_rot=pre_rot)
             with prof.timed("moe: combine"):
-                # the shared row read from sy where it is (the copy's bits, one pass less); decode windows too unless
-                # TF_GLM_COMBINE_SY=0
                 p16 = getattr(b, "part16", None)
                 if p16 is not None:           # TF_GLM_PF_PART16: the sum rounded to bf16 by the combine
                     glue.combine_shared(b.ey[lo:hi], b.sy[lo:hi], b.wts[lo:hi], p16[lo:hi])

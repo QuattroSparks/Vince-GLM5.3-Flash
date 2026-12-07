@@ -234,9 +234,15 @@ def layer_steps(w, st, b, R: int, nch: int | None, host_pos: int):
                         _mixer(layer, w, hs, half, n, chunks_for(hs, n), pos, None)
                     with prof.timed("hc"):
                         route = None
-                        if layer.mlp is None:          # TF_GLM_PF_OWN_ROUTER (hcsplit): the MoE router on own rows
+                        moe_rot = None
+                        if layer.mlp is None:          # TF_GLM_PF_OWN_ROUTER + PF_MQ (hcsplit): router + FP8 rot on own rows
                             route = (lambda lo, hi, half=half, layer=layer: moe_route(layer, w, half, lo, hi))
-                        half.split.glue_side(layer.ffn_hc, layer.post_norm, router=route)
+                            sh = layer.moe.shared
+                            if sh is not None and getattr(sh.gu, "w8_cb_is_rot", False) and layer.moe.experts.shared_suh is not None:
+                                from . import exl3_mm as _exl3_mm
+                                if _exl3_mm.prompt_fp8_mode() in (1, 2):
+                                    moe_rot = layer.moe.experts.shared_suh
+                        half.split.glue_side(layer.ffn_hc, layer.post_norm, router=route, moe_rot=moe_rot)
             for half, hs, n, pos in halves:
                 half.split.join()
                 _ffn(layer, w, half, n)

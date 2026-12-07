@@ -10,7 +10,7 @@ if os.environ.get("TF_GLM_PF_NSYS") == "1" and rank0 and not os.environ.get("TF_
     os.environ["TF_GLM_PF_NSYS_INNER"] = "1"
     out = os.environ.get("TF_GLM_PF_NSYS_OUT", "/cache/pf-trace")
     os.execvp("nsys", ["nsys", "profile", "-t", "cuda,nvtx", "--capture-range=cudaProfilerApi",
-                       "--capture-range-end=stop", "--cuda-memory-usage=false", "-o", out, "-f", "true",
+                       "--capture-range-end=stop", "--cuda-memory-usage=false", "--cuda-graph-trace=node", "-o", out, "-f", "true",
                        sys.executable, "/usr/local/bin/tensorfold", *argv])
 
 from tensorfold.cli import main  # noqa: E402

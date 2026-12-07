@@ -377,7 +377,7 @@ __device__ __forceinline__ float block_max(float v) {
 
 // Single-pass quantize_rows for K <= NT * MAX_IT * 16: reads each row once into registers, writes fragment-order e4m3
 // bytes (16B coalesced uint4 stores), optional group sums XS, and row scale A.
-template <int GS, int NT, int MAX_IT, bool WANT_XS>
+template <int GS, int NT, int MAX_IT, bool WANT_XS, bool ROW_MAJOR = false>
 __global__ void __launch_bounds__(NT) quantize_rows_1p_kernel(
     const __nv_bfloat16* __restrict__ X, uint8_t* __restrict__ X8, __nv_bfloat16* __restrict__ XS,
     float* __restrict__ A, int ldx, int K) {
@@ -408,10 +408,17 @@ __global__ void __launch_bounds__(NT) quantize_rows_1p_kernel(
         float p[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (c < nchunks) {
             uint4 out;
-            out.x = cvt_e4m3x4(lo[it].x, hi[it].x, a, p[0], p[1]);
-            out.y = cvt_e4m3x4(lo[it].y, hi[it].y, a, p[2], p[3]);
-            out.z = cvt_e4m3x4(lo[it].z, hi[it].z, a, p[4], p[5]);
-            out.w = cvt_e4m3x4(lo[it].w, hi[it].w, a, p[6], p[7]);
+            if constexpr (ROW_MAJOR) {
+                out.x = cvt_e4m3x4(lo[it].x, lo[it].y, a, p[0], p[1]);
+                out.y = cvt_e4m3x4(lo[it].z, lo[it].w, a, p[2], p[3]);
+                out.z = cvt_e4m3x4(hi[it].x, hi[it].y, a, p[4], p[5]);
+                out.w = cvt_e4m3x4(hi[it].z, hi[it].w, a, p[6], p[7]);
+            } else {
+                out.x = cvt_e4m3x4(lo[it].x, hi[it].x, a, p[0], p[1]);
+                out.y = cvt_e4m3x4(lo[it].y, hi[it].y, a, p[2], p[3]);
+                out.z = cvt_e4m3x4(lo[it].z, hi[it].z, a, p[4], p[5]);
+                out.w = cvt_e4m3x4(lo[it].w, hi[it].w, a, p[6], p[7]);
+            }
             x8r[c] = out;
         }
         if constexpr (WANT_XS) {
@@ -428,7 +435,7 @@ __global__ void __launch_bounds__(NT) quantize_rows_1p_kernel(
 }
 
 // 2-pass fallback for K > 4096 (any K divisible by GS and 32).
-template <int GS, bool WANT_XS>
+template <int GS, bool WANT_XS, bool ROW_MAJOR = false>
 __global__ void __launch_bounds__(256) quantize_rows_2p_kernel(
     const __nv_bfloat16* __restrict__ X, uint8_t* __restrict__ X8, __nv_bfloat16* __restrict__ XS,
     float* __restrict__ A, int ldx, int K) {
@@ -454,10 +461,17 @@ __global__ void __launch_bounds__(256) quantize_rows_2p_kernel(
         if (c < nchunks) {
             const uint4 l = xr[2 * c], h = xr[2 * c + 1];
             uint4 out;
-            out.x = cvt_e4m3x4(l.x, h.x, a, p[0], p[1]);
-            out.y = cvt_e4m3x4(l.y, h.y, a, p[2], p[3]);
-            out.z = cvt_e4m3x4(l.z, h.z, a, p[4], p[5]);
-            out.w = cvt_e4m3x4(l.w, h.w, a, p[6], p[7]);
+            if constexpr (ROW_MAJOR) {
+                out.x = cvt_e4m3x4(l.x, l.y, a, p[0], p[1]);
+                out.y = cvt_e4m3x4(l.z, l.w, a, p[2], p[3]);
+                out.z = cvt_e4m3x4(h.x, h.y, a, p[4], p[5]);
+                out.w = cvt_e4m3x4(h.z, h.w, a, p[6], p[7]);
+            } else {
+                out.x = cvt_e4m3x4(l.x, h.x, a, p[0], p[1]);
+                out.y = cvt_e4m3x4(l.y, h.y, a, p[2], p[3]);
+                out.z = cvt_e4m3x4(l.z, h.z, a, p[4], p[5]);
+                out.w = cvt_e4m3x4(l.w, h.w, a, p[6], p[7]);
+            }
             x8r[c] = out;
         }
         if constexpr (WANT_XS) {
@@ -473,17 +487,17 @@ __global__ void __launch_bounds__(256) quantize_rows_2p_kernel(
     }
 }
 
-template <int GS, bool WANT_XS>
+template <int GS, bool WANT_XS, bool ROW_MAJOR = false>
 void launch_quantize_rows(const __nv_bfloat16* xp, uint8_t* x8p, __nv_bfloat16* xsp, float* ap, int M, int K, int ldx) {
     auto stream = at::cuda::getCurrentCUDAStream();
     if (K <= 512) {
-        quantize_rows_1p_kernel<GS, 32, 1, WANT_XS><<<(unsigned)M, 32, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
+        quantize_rows_1p_kernel<GS, 32, 1, WANT_XS, ROW_MAJOR><<<(unsigned)M, 32, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
     } else if (K <= 2048) {
-        quantize_rows_1p_kernel<GS, 128, 1, WANT_XS><<<(unsigned)M, 128, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
+        quantize_rows_1p_kernel<GS, 128, 1, WANT_XS, ROW_MAJOR><<<(unsigned)M, 128, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
     } else if (K <= 4096) {
-        quantize_rows_1p_kernel<GS, 256, 1, WANT_XS><<<(unsigned)M, 256, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
+        quantize_rows_1p_kernel<GS, 256, 1, WANT_XS, ROW_MAJOR><<<(unsigned)M, 256, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
     } else {
-        quantize_rows_2p_kernel<GS, WANT_XS><<<(unsigned)M, 256, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
+        quantize_rows_2p_kernel<GS, WANT_XS, ROW_MAJOR><<<(unsigned)M, 256, 0, stream>>>(xp, x8p, xsp, ap, ldx, K);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -504,4 +518,12 @@ void qmm_quantize_rows_cuda(const at::Tensor& x, at::Tensor& x8, const c10::opti
         if (xsp) launch_quantize_rows<32, true>(xp, x8p, xsp, ap, M, K, ldx);
         else launch_quantize_rows<32, false>(xp, x8p, xsp, ap, M, K, ldx);
     }
+}
+
+void qmm_quantize_rows_rm_cuda(const at::Tensor& x, at::Tensor& x8, at::Tensor& a) {
+    const int M = static_cast<int>(x.size(0)), K = static_cast<int>(x.size(1)), ldx = static_cast<int>(x.stride(0));
+    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+    auto* x8p = reinterpret_cast<uint8_t*>(x8.data_ptr());
+    auto* ap = a.data_ptr<float>();
+    launch_quantize_rows<64, false, true>(xp, x8p, nullptr, ap, M, K, ldx);
 }
